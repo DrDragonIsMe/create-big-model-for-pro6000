@@ -29,8 +29,8 @@
 4. 任何卡都放不下时：卸载其它【空闲】的模型（in_flight==0，文本按最久未用）；
    正忙的模型绝不驱逐，直接返回 503 让客户端稍后重试
 5. 视频模型与文本模型平等：文本请求缺显存时，空闲的 ComfyUI（队列无任务，含模型
-   加载中判定）会被自动卸载其已加载模型（POST /free）让位；ComfyUI 有任务在跑则
-   503 等任务结束。卸载只释放模型权重，容器保留，下次视频任务自动重载。
+   加载中判定）会先卸载其已加载模型（POST /free）让位；进程驻留显存仍导致不足时，
+   再停止空闲 ComfyUI 容器。ComfyUI 有任务在跑则 503 等任务结束；切回视频时会拉起容器。
 6. 上下文长度一律按模型原生上限（models.json 的 gw.max_len）配满，不降档
 7. 卸载只发生在"需要腾显存"时，不设空闲定时器
 8. 同一模型可在每张卡上各起一个副本（models.json 的 gw.replicas），请求按副本在途数
@@ -187,6 +187,20 @@ def model_dir(name, d=None):
     return None
 
 
+def _model_ext_volumes(dirname):
+    """模型目录若是软链指向 models/llm 之外（闲置权重迁到外置盘 ~/4T/AI-models），
+    把真实路径按宿主原样再挂进后端容器：/models/<dir> 的软链在容器内才能解析。
+    目录仍在原盘时返回空 dict，挂载方案与历史完全一致。"""
+    try:
+        p = os.path.realpath(os.path.join(HOST_ROOT, "models/llm", dirname))
+        root = os.path.realpath(os.path.join(HOST_ROOT, "models/llm"))
+    except OSError:
+        return {}
+    if p == root or p.startswith(root + os.sep):
+        return {}
+    return {p: {"bind": p, "mode": "ro"}}
+
+
 def gpu_free():
     """返回 {gpu_index: {"free": MB, "total": MB}}"""
     out = subprocess.run(
@@ -300,7 +314,9 @@ def _container_state(name):
         c = dcli.containers.get(name)
         tail = ""
         if c.status != "running":
-            tail = c.logs(tail=30).decode(errors="replace")[-2000:]
+            # vLLM 的 API 进程最后才打印 "See root cause above"；真正的 worker
+            # 初始化错误在更前面，短尾日志会把唯一可操作的根因截掉。
+            tail = c.logs(tail=200).decode(errors="replace")[-12000:]
         return c.status, tail
     except docker.errors.NotFound:
         return None, ""
@@ -1000,7 +1016,7 @@ def _remove_backend_containers(b):
 
 def _run_backend(name, dirname, gpus, util, max_len, think, extra_args=None, env=None,
                  engine="vllm", gguf_include=None, plan=None, cname=None, image=None,
-                 max_num_seqs=None):
+                 max_num_seqs=None, tool_call_parser=None, reasoning_parser=None):
     kwargs = {}
     if len(gpus) > 1:
         kwargs["ipc_mode"] = "host"
@@ -1015,7 +1031,7 @@ def _run_backend(name, dirname, gpus, util, max_len, think, extra_args=None, env
            "--gpu-memory-utilization", str(util),
            "--max-model-len", str(max_len),
            "--max-num-seqs", str(max_num_seqs or 128),
-           "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_xml"]
+           "--enable-auto-tool-choice", "--tool-call-parser", tool_call_parser or "qwen3_xml"]
     # vLLM 默认不报 usage.prompt_tokens_details.cached_tokens，Anthropic 协议的
     # cache_read_input_tokens 就没数据可回填（Claude Code 状态栏恒 0/256k）。
     # extra_args 里已手传同名 flag（含 --no- 形式）时不重复注入。
@@ -1024,7 +1040,7 @@ def _run_backend(name, dirname, gpus, util, max_len, think, extra_args=None, env
         cmd += ["--enable-prompt-tokens-details"]
     if think:
         # 仅思考模型可加 reasoning parser；非思考模型强开会把正文吞进 reasoning_content
-        cmd += ["--reasoning-parser", "qwen3"]
+        cmd += ["--reasoning-parser", reasoning_parser or "qwen3"]
     if extra_args:
         # 如 YaRN 扩上下文的 --hf-overrides（models.json 里按模型配置）
         cmd += extra_args
@@ -1039,13 +1055,14 @@ def _run_backend(name, dirname, gpus, util, max_len, think, extra_args=None, env
         # 如 YaRN 超长所需的 VLLM_ALLOW_LONG_MAX_MODEL_LEN=1（models.json 里按模型配置）
         environment.update(env)
     dcli.containers.run(
-        VLLM_IMAGE, command=cmd, name=cname or f"ai-vllm-{name}", detach=True,
+        image or VLLM_IMAGE, command=cmd, name=cname or f"ai-vllm-{name}", detach=True,
         device_requests=[docker.types.DeviceRequest(
             device_ids=[str(g) for g in gpus], capabilities=[["gpu"]])],
         network=NETWORK, shm_size="16g",
         environment=environment,
         volumes={f"{HOST_ROOT}/models/llm": {"bind": "/models", "mode": "rw"},
-                 cache_host: {"bind": "/root/.cache", "mode": "rw"}},
+                 cache_host: {"bind": "/root/.cache", "mode": "rw"},
+                 **_model_ext_volumes(dirname)},
         **kwargs)
 
 
@@ -1131,18 +1148,20 @@ def _run_llamacpp(name, dirname, gpus, max_len, think, gguf_include, extra_args=
         network=NETWORK, shm_size="16g",
         environment=dict(env or {}),
         healthcheck=hc,
-        volumes={f"{HOST_ROOT}/models/llm": {"bind": "/models", "mode": "rw"}},
+        volumes={f"{HOST_ROOT}/models/llm": {"bind": "/models", "mode": "rw"},
+                 **_model_ext_volumes(dirname)},
         **kwargs)
 
 
 # ---------- 调度 ----------
 
 def evict_idle(need):
-    """need: {gpu: 需要空闲MB}。卸载空闲文本后端（LRU）与空闲 ComfyUI 的已加载模型
-    直到满足；返回仍不满足的 gpu 列表。busy（in_flight>0 / 加载中 / 视频队列有任务）
-    的模型绝不驱逐。"""
+    """need: {gpu: 需要空闲MB}。卸载空闲文本后端（LRU），再对空闲 ComfyUI
+    先 /free、仍不足则停止容器，直到满足；返回仍不满足的 gpu 列表。
+    busy（in_flight>0 / 加载中 / 视频队列有任务）的模型绝不驱逐。"""
     evicted = False
     unloaded_comfy = set()  # 本轮回已调过 /free 的实例，避免重复卸载刷日志
+    stopped_comfy = set()   # 停止失败也不反复重试，避免刷日志
     deadline = time.time() + 90  # 强杀容器/卸载模型后显存释放有延迟，最多等 90s
     while True:
         free = gpu_free()
@@ -1169,6 +1188,19 @@ def evict_idle(need):
             if comfy_queue_busy(inst["port"]):
                 continue  # 视频有任务在跑/加载中：绝不驱逐
             if inst["port"] in unloaded_comfy:
+                cname = inst["container"]
+                if cname in stopped_comfy:
+                    continue
+                stopped_comfy.add(cname)
+                try:
+                    # /free 只释放模型权重，ComfyUI/CUDA 上下文仍可驻留数百 MB。
+                    # GLM 这类整卡预算模型需要这些空间；队列已确认空闲，停容器可安全释放。
+                    log(f"/free 后显存仍不足，停止空闲 ComfyUI 容器 {cname}"
+                        f"（释放 GPU {sorted(inst['gpus'])}）")
+                    dcli.containers.get(cname).stop(timeout=30)
+                    freed = True
+                except Exception as e:
+                    log(f"停止空闲 ComfyUI 容器 {cname} 失败: {e}")
                 continue
             comfy_unload(inst["port"])
             unloaded_comfy.add(inst["port"])
@@ -1224,10 +1256,11 @@ def clamp_max_tokens(name, man, body):
     部分客户端（如 Kimi CLI 的 openai provider）默认带巨大的 max_tokens，
     prompt 刚过半就被 400 误当"上下文溢出"触发 compact（256K 模型 67K 就压缩）。
 
-    钳制下限 min_out：allowed 低于 min_out 时不再继续下调，改按 min_out 转发——
-    估算偏保守时 vLLM 正常受理；真放不下时由 vLLM 返回原生 400 透传给客户端
-    触发 compact。绝不能钳到极小值（如 1024）：思考模型会把预算全烧在推理上，
-    以 finishReason=length 收尾且只有 thinking、没有正文/工具调用，客户端直接报错。
+    钳制下限 min_out：大输出请求在 allowed 低于 min_out 时不再继续下调，改按 min_out
+    转发——估算偏保守时 vLLM 正常受理；后端按真实 prompt tokens 拒绝时，
+    _context_budget_retry 按实际余量重试一次，仍放不下才透传 400 触发 compact。
+    用户显式给出不超过 min_out 的小预算时保持原值，绝不能反向提高，
+    否则长 prompt 的小输出请求会被网关自己变成上下文溢出。
     """
     try:
         payload = json.loads(body)
@@ -1244,15 +1277,47 @@ def clamp_max_tokens(name, man, body):
     for key in ("max_tokens", "max_completion_tokens"):
         mt = payload.get(key)
         if isinstance(mt, int) and mt > allowed:
+            if mt <= min_out:
+                continue
             payload[key] = max(min_out, allowed)
             log(f"{name}: {key} {mt} -> {payload[key]}（prompt 估 {est_prompt} tokens）"
-                + ("［保底预算，超出由后端 400 触发 compact］" if allowed < min_out else ""))
+                + ("［保底预算，必要时按后端实测量重试］" if allowed < min_out else ""))
     # 修正 reasoning_effort：claude 可能发 vllm 不支持的值
     effort = payload.get("reasoning_effort")
     if effort == "high":
         payload["reasoning_effort"] = "xhigh"
         log(f"{name}: reasoning_effort high -> xhigh")
     return json.dumps(payload).encode()
+
+
+def _context_budget_retry(name, body, status, raw):
+    """vLLM 上下文 400 含真实 input/output tokens；据此只重试一次，不盲目重复请求。"""
+    if status != 400 or not isinstance(body, dict):
+        return None
+    try:
+        error = json.loads(raw)
+        message = (error.get("error") or {}).get("message", "")
+    except (TypeError, ValueError, AttributeError):
+        message = ""
+    if not message:
+        message = raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)
+    match = re.search(
+        r"maximum context length is (\d+) tokens.*?requested (\d+) output tokens.*?"
+        r"at least (\d+) input tokens", message, re.IGNORECASE)
+    if not match:
+        return None
+    max_len, requested, prompt_tokens = (int(v) for v in match.groups())
+    key = next((k for k in ("max_completion_tokens", "max_tokens")
+                if body.get(k) == requested), None)
+    if key is None:
+        return None
+    allowed = max_len - prompt_tokens - 1024
+    if allowed >= requested or allowed < min(requested, 1024):
+        return None
+    retry = dict(body)
+    retry[key] = allowed
+    log(f"{name}: 上游实测 prompt {prompt_tokens} tokens，{key} {requested} -> {allowed}，重试一次")
+    return retry
 
 
 async def ensure_loaded(name, man, want_gpus=None, op=None, want_replicas=None):
@@ -1340,7 +1405,8 @@ async def ensure_loaded(name, man, want_gpus=None, op=None, want_replicas=None):
             cand_sets += [[g] for g in sorted(free) if g not in gpus]
 
         def need_of(gs):
-            return {g: int(util * free[g]["total"]) + NEED_MARGIN_MB for g in gs}
+            margin_mb = int(gw.get("preflight_margin_mb", NEED_MARGIN_MB))
+            return {g: int(util * free[g]["total"]) + margin_mb for g in gs}
 
         def budget_avail(gs):
             r = {}
@@ -1366,14 +1432,30 @@ async def ensure_loaded(name, man, want_gpus=None, op=None, want_replicas=None):
                             pot[g] += int(b.get("util", 0.92) * free[g]["total"])
             # 视频与文本平等：占用目标卡且队列空闲的 ComfyUI 可被卸载，
             # 卸载后该卡可用 = 总量 - 文本预算占用
+            busy_comfy_gpus = set()
             for inst in await asyncio.to_thread(comfy_instances):
-                if any(g in pot for g in inst["gpus"]) \
-                        and not await asyncio.to_thread(comfy_queue_busy, inst["port"]):
-                    for g in inst["gpus"]:
-                        if g in pot:
-                            occ = sum(int(b.get("util", 0.92) * free[g]["total"])
-                                      for b in backends.values() if g in b["gpus"])
-                            pot[g] = max(pot[g], free[g]["total"] - occ)
+                overlap = set(inst["gpus"]) & set(pot)
+                if not overlap:
+                    continue
+                if await asyncio.to_thread(comfy_queue_busy, inst["port"]):
+                    busy_comfy_gpus.update(overlap)
+                    continue
+                for g in inst["gpus"]:
+                    if g in pot:
+                        occ = sum(int(b.get("util", 0.92) * free[g]["total"])
+                                  for b in backends.values() if g in b["gpus"])
+                        pot[g] = max(pot[g], free[g]["total"] - occ)
+            # 预算加回会低估实际释放量（后端占用可超过 util 预算）。再用物理上限
+            # 补判，能否真释放由 evict_idle 删除后按 nvidia-smi 复核；正忙文本保留
+            # 完整预算，繁忙视频所在卡不做这个乐观估算。
+            for g in gs:
+                if g in busy_comfy_gpus:
+                    continue
+                busy_occ = sum(
+                    int(b.get("util", 0.92) * free[g]["total"])
+                    for b in backends.values() if g in b["gpus"]
+                    and (b["in_flight"] > 0 or b["status"] not in ("ready", "adopted")))
+                pot[g] = max(pot[g], free[g]["total"] - busy_occ)
             if evictable is None and all(pot[g] >= need[g] for g in gs):
                 evictable = (gs, need)
 
@@ -1445,7 +1527,9 @@ async def ensure_loaded(name, man, want_gpus=None, op=None, want_replicas=None):
                                         think, gw.get("extra_args"), gw.get("env"),
                                         engine, d.get("gguf_include"), plan, node,
                                         image=gw.get("image"),
-                                        max_num_seqs=gw.get("max_num_seqs"))
+                                        max_num_seqs=gw.get("max_num_seqs"),
+                                        tool_call_parser=gw.get("tool_call_parser"),
+                                        reasoning_parser=gw.get("reasoning_parser"))
                 launched.append(node)
         except Exception:
             # 某副本连容器都没拉起来：删掉已拉起的副本，别留登记之外占着显存的孤儿容器
@@ -1557,7 +1641,8 @@ def adopt_existing():
             items.sort(key=lambda t: t[0])
             gpus = sorted({g for _, _, gs, _, _ in items for g in gs})
             slots = next((s for _, _, _, _, s in items if s is not None), None)
-            backends[name] = {"container": items[0][3], "gpus": gpus, "util": 0.92,
+            util = float(man.get(name, {}).get("gw", {}).get("util", 0.92))
+            backends[name] = {"container": items[0][3], "gpus": gpus, "util": util,
                               "in_flight": 0, "last_used": time.time(),
                               "status": "adopted", "engine": items[0][1], "slots": slots,
                               "replicas": len(items),
@@ -1978,7 +2063,7 @@ def _yarn_cap(d, gw):
                 cap = max(cap, int(int(o.group(1)) * float(m.group(1))))
             except ValueError:
                 pass
-    return cap
+    return min(cap, int(d.get("served_max_ctx") or cap))
 
 
 def _ctx_est(d, gw, weights_gb, gmem_gb, cards):
@@ -2444,15 +2529,34 @@ async def proxy(name, request: Request):
                             status_code=502)
 
     if r.status_code >= 400:
-        # 上游错误：读出错误体记入网关日志（vLLM 自身不记 400 原因），再原样透传给客户端
         err = await r.aread()
         await r.aclose()
-        b["in_flight"] -= 1
-        p["in_flight"] -= 1
-        log(f"{name} 上游 {r.status_code}: {err.decode(errors='replace')[:500]}")
-        return StreamingResponse(iter([err]), status_code=r.status_code,
-                                 headers={"content-type": r.headers.get(
-                                     "content-type", "application/json")})
+        try:
+            payload = json.loads(body)
+        except (TypeError, ValueError):
+            payload = None
+        retry = _context_budget_retry(name, payload, r.status_code, err)
+        if retry is not None:
+            body = json.dumps(retry, ensure_ascii=False).encode()
+            try:
+                req = http.build_request(request.method, url, content=body, headers=headers)
+                r = await http.send(req, stream=True)
+            except Exception as e:
+                b["in_flight"] -= 1
+                p["in_flight"] -= 1
+                return JSONResponse({"error": {"message": f"上下文预算重试失败: {e}",
+                                               "type": "proxy_error"}}, status_code=502)
+            if r.status_code >= 400:
+                err = await r.aread()
+                await r.aclose()
+        if r.status_code >= 400:
+            # 重试后仍失败或不是上下文预算错误：记录并原样透传，让客户端按原生错误处理
+            b["in_flight"] -= 1
+            p["in_flight"] -= 1
+            log(f"{name} 上游 {r.status_code}: {err.decode(errors='replace')[:500]}")
+            return StreamingResponse(iter([err]), status_code=r.status_code,
+                                     headers={"content-type": r.headers.get(
+                                         "content-type", "application/json")})
 
     if live_tokens and not client_stream:
         try:
@@ -2623,13 +2727,29 @@ async def _send_chat(name, manifest, body):
     if response.status_code >= 400:
         raw = await response.aread()
         await response.aclose()
-        _release_chat_backend(backend, peer)
-        try:
-            payload = json.loads(raw)
-        except Exception:
-            payload = {"error": {"message": raw.decode(errors="replace")[:1000], "type": "api_error"}}
-        log(f"{name} 兼容接口上游 {response.status_code}: {raw.decode(errors='replace')[:500]}")
-        raise UpstreamError(response.status_code, payload)
+        retry = _context_budget_retry(name, body, response.status_code, raw)
+        if retry is not None:
+            body = retry
+            try:
+                req = http.build_request("POST", url, content=json.dumps(body, ensure_ascii=False).encode(),
+                                         headers={"content-type": "application/json"})
+                response = await http.send(req, stream=True)
+            except Exception as e:
+                _release_chat_backend(backend, peer)
+                raise UpstreamError(502, {"error": {"message": f"上下文预算重试失败: {e}",
+                                                    "type": "api_error"}})
+            if response.status_code >= 400:
+                raw = await response.aread()
+                await response.aclose()
+        if response.status_code >= 400:
+            _release_chat_backend(backend, peer)
+            try:
+                payload = json.loads(raw)
+            except Exception:
+                payload = {"error": {"message": raw.decode(errors="replace")[:1000],
+                                     "type": "api_error"}}
+            log(f"{name} 兼容接口上游 {response.status_code}: {raw.decode(errors='replace')[:500]}")
+            raise UpstreamError(response.status_code, payload)
     return backend, peer, response
 
 
@@ -2799,9 +2919,9 @@ DSH_LIFT_THROTTLE = float(os.environ.get("DSH_LIFT_THROTTLE", "15"))
 # 上游 HTTP 能应答之后，remote.mux 的 WS handler 还要晚一点才挂上（实测刚拉起的头几百毫秒，
 # WS 握手会被上游直接断链）。这是"看似可用、其实未就绪"的窗口，所以只在握手阶段兜一下。
 DSH_WS_CONNECT_WAIT = float(os.environ.get("DSH_WS_CONNECT_WAIT", "10"))
-# DSH 上游客户端的超时。必须与全局 http 一致（长任务/SSE/大文件都靠它），只是这个 client
-# 改成"一请求一个"之后要在原地再写一遍 —— 见 dsh_proxy 的注释。
-_DSH_TIMEOUT = httpx.Timeout(3600.0, connect=10.0)
+# DSH 长任务/SSE 可能超过一小时没有数据，读超时不能按普通 HTTP 请求处理；
+# 连接建立仍限 10 秒，写入和连接池沿用 1 小时上限。
+_DSH_TIMEOUT = httpx.Timeout(3600.0, connect=10.0, read=None)
 DSH_HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                    "te", "trailer", "transfer-encoding", "upgrade", "content-length"}
 
@@ -3024,6 +3144,9 @@ async def dsh_proxy(request: Request, path: str = ""):
         try:
             async for chunk in up.aiter_raw():
                 yield chunk
+        except httpx.HTTPError as e:
+            # 响应头已经发出，不能改送 JSON；干净收尾让客户端重连，不抛 ASGI 异常
+            log(f"DSH 流式读取中断 ({request.method} {request.url.path}): {type(e).__name__}: {e}")
         finally:
             with suppress(Exception):
                 await up.aclose()

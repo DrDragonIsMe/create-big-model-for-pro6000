@@ -112,15 +112,18 @@ sudo ./scripts/install-prereqs.sh   # ① Docker + NVIDIA Container Toolkit（�
 注：`start.sh` 对选中的模型自动执行"缺则下载、有则校准"，②③ 可省略（手动跑可提前准备、断点续传更可控）。
 
 `think`（是否思考模型）和 `max_ctx`（上下文上限）不用手填：校准脚本以模型自带的
-`chat_template.jinja` / `config.json` 为准自动修正。网关据此决定是否给后端加
-`--reasoning-parser qwen3`——非思考模型强开会导致正文为空（已踩过坑）。
+`chat_template.jinja`（含 `tokenizer-compat/`）/ `config.json` 为准自动修正。网关据此及模型配置选择
+`qwen4`、`qwen3` 等 reasoning parser——非思考模型强开会导致正文为空（已踩过坑）。
 
 ## 上下文长度（YaRN 扩展）
 
-各模型原生均为 256K；`models.json` 的 `gw.max_len` 是网关实际上限（钳制、调度都按它走）：
+Qwen4 原生支持 1M，其余下列 Qwen3 模型原生多为 256K；`models.json` 的 `gw.max_len` 是网关实际上限（钳制、调度都按它走）：
 
 | 模型 | 实际上限 | 说明 |
 |---|---|---|
+| qwen4-35b-a3b | 1M（原生） | BF16 单卡，原生 NVFP4 KV + FP8 indexer 缓存；KV 池实测 2,367,882 tokens，n-gram 表 offload 到主内存 |
+| Qwen4-Mix | 1M（原生，单路） | BF16 + Looped T=3，FP8 KV；KV 池实测 1,117,506 tokens；1,048,515-token 总上下文请求已通过，无 OOM |
+| glm5.3-flash | 96K（98,304 tokens） | 320B-A18B NVFP4 双卡独占，`util=0.989`，权重全部驻留 GPU；KV 池实测 108,386 tokens |
 | qwen3.8-flash-next | 1M | 官方 YaRN factor 4.0（混合注意力，KV 开销小） |
 | qwen3.8-flash-next-iq3s | 1M | llama.cpp 引擎 + YaRN factor 4.0（`--rope-scaling yarn`），与 vLLM 旗舰同语义；实测单卡 96GB 显存 85GB 可跑，2×48GB 机自动跨卡分层（`--split-mode layer`）摊分 |
 | qwen3.6-35b-a3b | 1.01M | 官方 YaRN factor 4.0；需 FP8 变体（bf16 下 KV 余量不够） |
@@ -140,7 +143,7 @@ YaRN 通过 `gw.extra_args`（`--hf-overrides`）+ `gw.env`（`VLLM_ALLOW_LONG_M
 | 双卡分工 | 2 张卡（默认） | LLM 默认占 GPU1，视频占 GPU0，真并行；视频未用时第二个 LLM 可放 GPU0 并存（按模型名路由） |
 | 双卡 TP | 2 张卡 + `--tp 2` | vLLM 单引擎跨卡：整池 KV 换单请求 ctx（27b fp8 @2×48GB：193K→895K）；解码速度**不涨**（无 NVLink 卡 all-reduce 净亏，实测 bf16TP2 611 < fp8 单卡 658 tok/s）；视频/副本让位；远程等价 `gateway/load {"mode":"tp"}`（ctx 持久化仍需本命令落 gw.max_len） |
 | 双卡副本 | 2 张卡 + `--replicas 2` | 每卡一份完整副本，网关按在途数分流，聚合吞吐≈×2、每流 ctx 不变；视频让位；远程等价 `gateway/load {"mode":"replica"}` |
-| 双卡旗舰 | 2 张卡 + 选大模型 | qwen3.8-flash-next（125GB FP8）占双卡，准入按整机池 `gmem×张数×0.92`（2×48GB 机池容 88GB 会被拒，应选 iq3s）；start.sh 会自动停止运行中的 ComfyUI 腾显存（有任务在跑先提示确认）；下次选回视频时自动拉起 |
+| 双卡旗舰 | 2 张卡 + 选大模型 | qwen3.8-flash-next（125GB FP8）或 glm5.3-flash（177GB NVFP4）占双卡，准入默认按整机池 `gmem×张数×0.92`（GLM 由 `pool_util=0.985` 覆盖）；start.sh 会自动停止运行中的 ComfyUI 腾显存（有任务在跑先提示确认）；下次选回视频时自动拉起 |
 | 单卡共享 | 1 张卡 | LLM 限 ≤38GB（FP8），与视频分时共享显存 |
 | 独占模式 | 旗舰量化模型 | qwen3.8-flash-next-iq3s（GGUF 84G，llama.cpp）：96GB 卡机吃满整卡；2×48GB 机自动跨卡按层摊分（`--split-mode layer` + 按显存比例的 `--tensor-split`）；视频自动灰化；`--switch video` 自动降回 27B 共存 |
 
@@ -152,6 +155,8 @@ YaRN 通过 `gw.extra_args`（`--hf-overrides`）+ `gw.env`（`VLLM_ALLOW_LONG_M
 
 | 模型 | 精度 | 大小 | 卡数 | 默认推荐 |
 |---|---|---|---|---|
+| qwen4-35b-a3b | BF16 | 106G（GPU 权重 72.7G） | 1 卡（GPU1） | ✅ 原生 1M，另需约 41GB 主内存 |
+| Qwen4-Mix | BF16 + Looped | 复用上述基座 + 104.6MB 适配器 | 1 卡（GPU0） | T=3，单路 1M 上下文，工程推理与工具调用 |
 | qwen3.8-27b | FP8 | 29G | 1 卡（GPU1） | ✅ 默认在线 |
 | qwen3.8-27b | BF16 | 54G | 1 卡 | 备用 |
 | qwen3.6-35b-a3b | FP8 | 35G | 1 卡 | ✅ |
@@ -161,6 +166,7 @@ YaRN 通过 `gw.extra_args`（`--hf-overrides`）+ `gw.env`（`VLLM_ALLOW_LONG_M
 | qwen3-coder-30b-a3b | BF16 | 57G | 1 卡 | 备用 |
 | qwen3.8-flash-next | FP8 | 173G | 2 卡 | ✅ 需独占双卡 |
 | qwen3.8-flash-next-iq3s | GGUF IQ3_S + mmproj | 84G+0.9G | 1 卡（llama.cpp） | ✅ 单卡独占（parallel=2 自动规划，200B 级旗舰单卡版，支持图像/视频理解） |
+| glm5.3-flash | NVFP4（MoE 专家 W4A4，MTP 层 FP8） | 177G（完整仓库 184G） | 2 卡 TP | ✅ 双卡独占，96K 纯 GPU（0.989），支持图像/视频理解 |
 | deepseek-v4.1-flash | GGUF UD-Q2_K_XL + mmproj | 335G | 2 卡（llama.cpp） | ✅ 双卡独占 + 内存 offload（parallel=2，2×256K，支持图像/视频理解） |
 
 ### 视频/图像模型（ComfyUI）
@@ -204,4 +210,4 @@ YaRN 通过 `gw.extra_args`（`--hf-overrides`）+ `gw.env`（`VLLM_ALLOW_LONG_M
 - 自动卸载只由文本请求触发；视频请求直连 ComfyUI 不经过网关，跑大视频任务前需手动腾显存：`curl -X POST http://localhost:8000/v1/gateway/unload_all`（正忙/加载中的模型跳过并在 `busy` 字段列出，网关保持常驻、请求来了自动重载）
 - 详细设计见方案文档（plans/miles-morales-siryn-batgirl.md）
 
-**存储空间**：LLM 模型共 ~532G（9 个变体），ComfyUI 视频模型共 ~434G，HF 缓存 ~330K。总计约 **966GB**。所有文件均已下载完毕，`manage.sh download` 检测到已有文件时会自动跳过。
+**存储空间**：LLM 模型共 ~717G（10 个变体），ComfyUI 视频模型共 ~434G，HF 缓存 ~330K。总计约 **1.15TB**。所有文件均已下载完毕，`manage.sh download` 检测到已有文件时会自动跳过。

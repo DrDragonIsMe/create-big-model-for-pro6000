@@ -56,6 +56,19 @@ def fetch_llm(t):
     dest = os.path.join(MODELS, "llm", t["name"])
     os.makedirs(dest, exist_ok=True)
     snapshot(t["repo"], t.get("includes"), dest)
+    if t["repo"] == "RedHatAI/GLM-5.3-Flash-NVFP4":
+        # 上游 ignore 列表沿用 transformers 的 forget_gate 路径，与实际张量及
+        # vLLM 模块名不一致；只修正元数据名称，不触碰 safetensors 权重。
+        path = os.path.join(dest, "config.json")
+        cfg = json.load(open(path, encoding="utf-8"))
+        qc = cfg.get("quantization_config") or {}
+        ignore = qc.get("ignore") or []
+        fixed = [x.replace(".self_attn.forget_gate.f_", ".self_attn.f_") for x in ignore]
+        if fixed != ignore:
+            qc["ignore"] = fixed
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            log("已校正 GLM-5.3-Flash 量化 ignore 路径")
     log(f"{t['name']} -> llm/{t['name']}")
 
 def main():

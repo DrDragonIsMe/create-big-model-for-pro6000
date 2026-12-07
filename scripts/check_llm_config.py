@@ -3,10 +3,10 @@
 
 检查项：
 1. think        — chat_template.jinja 是否含 <think>/enable_thinking 标记。
-                  网关据此决定是否加 --reasoning-parser qwen3；
+                  网关据此启用 gw.reasoning_parser（默认 qwen3）；
                   非思考模型强开会把正文吞进 reasoning（正文为空的已知事故）。
-2. 工具调用格式  — 模板是否输出 <function= XML 格式（gateway 固定 qwen3_xml parser）。
-                  非 XML 格式（如 hermes JSON）会报警告，需改 gateway 的 parser。
+2. 工具调用格式  — 默认 qwen3_xml parser 要求模板输出 <function= XML 格式。
+                  模型可通过 gw.tool_call_parser 选择其它解析器（如 GLM 的 glm47）。
 3. max_ctx      — 与 config.json 的 max_position_embeddings（含 YaRN 换算）对齐。
 4. gw.max_len   — 不得超过模型实际上限；gw.extra_args 里配置了 YaRN
                   --hf-overrides 时，上限按扩展后（original × factor）计算。
@@ -24,6 +24,7 @@ def log(*a):
     print(*a, flush=True)
 
 def native_max_ctx(cfg):
+    cfg = cfg.get("text_config", cfg)
     mpe = cfg.get("max_position_embeddings", 0)
     rs = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}
     if rs.get("rope_type") == "yarn" and rs.get("factor"):
@@ -70,10 +71,14 @@ def check_model(name, d, fix, man):
 
     tpl_path = os.path.join(base, "chat_template.jinja")
     tpl = ""
+    if not os.path.exists(tpl_path):
+        tpl_path = os.path.join(base, "tokenizer-compat", "chat_template.jinja")
     if os.path.exists(tpl_path):
         tpl = open(tpl_path, encoding="utf-8").read()
     else:
         tc = os.path.join(base, "tokenizer_config.json")
+        if not os.path.exists(tc):
+            tc = os.path.join(base, "tokenizer-compat", "tokenizer_config.json")
         if os.path.exists(tc):
             tpl = json.load(open(tc, encoding="utf-8")).get("chat_template") or ""
     if not tpl:
@@ -93,9 +98,10 @@ def check_model(name, d, fix, man):
                 d["think"] = actual_think
             problems += 1
         # --- 工具格式 ---
-        if "<function=" not in tpl:
+        tool_parser = d.get("gw", {}).get("tool_call_parser", "qwen3_xml")
+        if tool_parser == "qwen3_xml" and "<function=" not in tpl:
             log(f"[{name}] 警告: 模板不是 <function= XML 格式，"
-                f"gateway 固定的 qwen3_xml parser 可能不适用，需人工确认")
+                f"qwen3_xml parser 可能不适用，需配置 gw.tool_call_parser")
             problems += 1
 
     cfg_path = os.path.join(base, "config.json")

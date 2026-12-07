@@ -29,3 +29,7 @@ __pycache__/
 
 # console agent 的任务运行日志（运行时数据）
 data/console-jobs/
+
+# 本地训练环境与外部源码克隆；Looped 部署补丁见 docker/vllm/looped-qwen4.patch
+training/swift-env/
+training/workspace/loopedqwen/

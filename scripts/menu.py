@@ -96,10 +96,10 @@ def pick_variant(llm, budget_gb):
             best = v
     return best
 
-def pool_cap(gpu_count, gmem):
-    """旗舰池准入上限（GB）：独占全部卡、整池按 0.92 用。
+def pool_cap(gpu_count, gmem, llm=None):
+    """旗舰池准入上限（GB）：默认整池按 0.92 用，模型可用 pool_util 覆盖。
     与 compute 里 flagship 分支的硬校验同口径——准入和使用必须是同一个数。"""
-    return int(gmem * gpu_count * 0.92)
+    return int(gmem * gpu_count * (llm or {}).get("pool_util", 0.92))
 
 def vllm_ctx(d, vram_eff, gmem, mem_util, tp):
     """vLLM 单请求上下文：(每卡预算×卡数 − 权重 − 4GB 运行预留) × 实测 KV 密度，
@@ -112,6 +112,7 @@ def vllm_ctx(d, vram_eff, gmem, mem_util, tp):
     这数是 per-model 的属性、不是机器的：27B 是 Qwen3_5ForConditionalGeneration
     混合 Mamba cache，KV 才这么密；换成纯 attention 模型会低一个量级。"""
     ctx_cap = max(int(d.get("max_ctx") or d["ctx_default"]), yarn_override_limit(d))
+    ctx_cap = min(ctx_cap, int(d.get("served_max_ctx") or ctx_cap))
     total = gmem * mem_util * (tp if tp > 1 else 1)
     kv_gb = max(0.0, total - vram_eff - 4)  # 权重之外可用于 KV 的显存
     density = int(d.get("kv_tokens_per_gb") or 15300)
@@ -212,18 +213,18 @@ def suggest_modes(man, *, gmem, gpu_count, bud, meta, llm_name, d, variant,
 
     # ④ 跨卡 TP：整池显存换单请求上下文，速度不涨
     if engine == "vllm" and gpu_count >= 2 and mode == "dual" and not args.tp:
-        tp_len, _, _ = vllm_ctx(d, vram_eff, gmem, 0.92, gpu_count)
+        tp_len, _, _ = vllm_ctx(d, vram_eff, gmem, d.get("pool_util", 0.92), gpu_count)
         if tp_len > max_len * 1.5:
             rows.append(f"长上下文优先：./scripts/start.sh --llm {llm_name} --tp {gpu_count} -y"
                         f" → {variant} 跨卡 TP 单请求 ctx≈{fmt_ctx(tp_len)}（现 {fmt_ctx(max_len)}）；解码速度不涨（无 NVLink 的消费卡实测 TP≈单卡），视频与副本全部让位")
 
     # ⑤ 整机池还装得下哪些 LLM（独占位候选，互斥关系点破）
-    pool_gb = pool_cap(gpu_count, gmem)
+    pool_gb = pool_cap(gpu_count, gmem, d)
     alts = []
     for n2, d2 in man["llm"].items():
         if n2 == llm_name or d2.get("deprecated") or d2["min_gpus"] > gpu_count:
             continue
-        v2 = pick_variant(d2, pool_gb)
+        v2 = pick_variant(d2, pool_cap(gpu_count, gmem, d2))
         if not v2:
             continue
         star = "★" if llm_downloaded(n2) else " "
@@ -232,7 +233,7 @@ def suggest_modes(man, *, gmem, gpu_count, bud, meta, llm_name, d, variant,
             cl = int(d2.get("gw", {}).get("max_len") or 0)
             hint = f"，ctx≈{fmt_ctx(cl)}" if cl else ""
         else:
-            est = vllm_ctx(d2, d2["variants"][v2], gmem, 0.92, gpu_count)[0]
+            est = vllm_ctx(d2, d2["variants"][v2], gmem, d2.get("pool_util", 0.92), gpu_count)[0]
             hint = f"，ctx≈{fmt_ctx(est)}"
         alts.append(f"{star}{n2}（{vs}{hint}）")
     if alts:
@@ -294,7 +295,7 @@ def compute(args, man, gpu_count, gpu_mem, ram_gb=0):
             fit = pick_variant(d, budget)
             # 旗舰池模式：单卡/半池预算都装不下时，按整机池再判一次
             # （如 2×48GB 上的 84GB GGUF 走跨卡分层，与 compute 的 flagship 准入同口径）
-            pool_budget = pool_cap(gpu_count, gmem)
+            pool_budget = pool_cap(gpu_count, gmem, d)
             if d.get("host_offload"):
                 pool_budget += max(0, ram_gb - 16)
             pool_fit = None if (fit or gpu_count < 2) else pick_variant(d, pool_budget)
@@ -341,14 +342,14 @@ def compute(args, man, gpu_count, gpu_mem, ram_gb=0):
         if gpu_count == 1:
             vbudget = bud["single_llm"]
         elif d["min_gpus"] == 2:
-            vbudget = pool_cap(gpu_count, gmem)  # 旗舰模型：整池放得下的变体才可选（原来无条件取最大，48GB 双卡会误放 125GB FP8）
+            vbudget = pool_cap(gpu_count, gmem, d)  # 旗舰模型：整池放得下的变体才可选（原来无条件取最大，48GB 双卡会误放 125GB FP8）
         else:
             vbudget = round(gmem * meta["dual_llm_util"])
             # 半池预算内没变体时按整机池再选一次：2×48GB 上的 84GB GGUF 走
             # flagship 分支跨卡分层——原来选不到变体就在这里直接拒绝，
             # 下面 186 行的池准入形同虚设（只有手传 --variant 才进得去）
             if pick_variant(d, vbudget) is None:
-                vbudget = pool_cap(gpu_count, gmem)
+                vbudget = pool_cap(gpu_count, gmem, d)
         if d.get("host_offload") and gpu_count >= 2:
             vbudget += max(0, ram_gb - 16)
         variant = pick_variant(d, vbudget)
@@ -367,7 +368,7 @@ def compute(args, man, gpu_count, gpu_mem, ram_gb=0):
         # 单卡放不下、但整池放得下：放行，由下面的 flagship 分支按 gpu_count 张卡做张量并行。
         # 原来这里无条件 exit，把本文件已实现的 TP 路径堵死了——
         # 于是 2×48GB 机器永远用不上 54GB bf16，只能退到 fp8 单卡。
-        pool_gb = int(gmem * gpu_count * 0.92)
+        pool_gb = int(gmem * gpu_count * d.get("pool_util", 0.92))
         if vram > pool_gb:
             sys.exit(f"错误：{llm_name}:{variant}（{vram}GB）单卡放不下，"
                      f"{gpu_count} 卡总可用 {pool_gb}GB 也放不下，请换更小的量化版")
@@ -384,9 +385,9 @@ def compute(args, man, gpu_count, gpu_mem, ram_gb=0):
             sys.exit("错误：--tp 与 --replicas 互斥：TP 是单引擎跨卡换上下文，副本是每卡一份换吞吐")
         if not 2 <= args.tp <= gpu_count:
             sys.exit(f"错误：--tp 需要 2..{gpu_count}（本机 {gpu_count} 卡）")
-        if vram > gmem * args.tp * 0.92:
+        if vram > gmem * args.tp * d.get("pool_util", 0.92):
             sys.exit(f"错误：{llm_name}:{variant}（{vram}GB）超过 {args.tp} 卡可用 "
-                     f"{int(gmem * args.tp * 0.92)}GB，TP 放不下")
+                     f"{int(gmem * args.tp * d.get('pool_util', 0.92))}GB，TP 放不下")
 
     # ---------- 摆放 ----------
     comfy_enabled = 1
@@ -413,7 +414,7 @@ def compute(args, man, gpu_count, gpu_mem, ram_gb=0):
         mode = "flagship"
         tp = args.tp
         llm_devices = ",".join(str(i) for i in range(tp))
-        mem_util = 0.92
+        mem_util = d.get("pool_util", 0.92)
         if tp < gpu_count:
             comfy_devices = ",".join(str(i) for i in range(tp, gpu_count))
             free_video = bud["video_card"]
@@ -429,12 +430,12 @@ def compute(args, man, gpu_count, gpu_mem, ram_gb=0):
         mode = "flagship"
         llm_devices = ",".join(str(i) for i in range(gpu_count))
         if engine == "vllm":
-            if vram > gmem * gpu_count * 0.92:
+            if vram > gmem * gpu_count * d.get("pool_util", 0.92):
                 sys.exit(f"错误：{llm_name}:{variant}（{vram}GB）超过 {gpu_count} 卡总显存"
-                         f"（{int(gmem * gpu_count * 0.92)}GB 可用），无法运行；"
+                         f"（{int(gmem * gpu_count * d.get('pool_util', 0.92))}GB 可用），无法运行；"
                          f"请改选 GGUF 量化版或其他模型")
             tp = gpu_count
-            mem_util = 0.92
+            mem_util = d.get("pool_util", 0.92)
             per_card_free = gmem - vram / gpu_count - 10
             free_video = per_card_free  # 两卡对称，视频在哪张卡都一样
         else:  # llamacpp

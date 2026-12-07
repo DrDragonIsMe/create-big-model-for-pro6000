@@ -1,0 +1,89 @@
+diff --git a/.gitignore b/.gitignore
+index 8713c32..7060dd1 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -6,6 +6,7 @@
+ !/LICENSE
+ !/CHANGELOG.md
+ !/HANDOFF.md
++!/Dockerfile.local-qwen4
+ !/env.sh
+ !/install_mac.sh
+ !/install_cuda.sh
+diff --git a/Dockerfile.local-qwen4 b/Dockerfile.local-qwen4
+new file mode 100644
+index 0000000..13f40de
+--- /dev/null
++++ b/Dockerfile.local-qwen4
+@@ -0,0 +1,4 @@
++FROM vllm/vllm-openai:qwen4
++
++COPY vllm_looped_qwen38 /opt/vllm_looped_qwen38
++RUN python3 -m pip install --no-cache-dir --no-deps /opt/vllm_looped_qwen38
+diff --git a/tests/test_qwen4_35b_loop.py b/tests/test_qwen4_35b_loop.py
+index d1acf0a..5e934ca 100644
+--- a/tests/test_qwen4_35b_loop.py
++++ b/tests/test_qwen4_35b_loop.py
+@@ -412,6 +412,7 @@ class TestDeferredHCVllmShareAndOrder(unittest.TestCase):
+         from types import SimpleNamespace
+         from vllm_looped_qwen38.modeling_looped_qwen4_exp import (
+             _attach_qwen4_layer_loras,
++            _remap_lora_base_weights,
+             _share_qwen4_layer_base_modules,
+         )
+ 
+@@ -483,6 +484,21 @@ class TestDeferredHCVllmShareAndOrder(unittest.TestCase):
+         self.assertIs(dst.mlp.experts.gate, dst.mlp.gate)
+         self.assertIsNot(src.mlp.experts.gate, dst.mlp.gate)
+ 
++        root = torch.nn.Module()
++        root.wrapped = dst.mlp.gate
++        root.plain = dst.linear_attn.out_proj
++        weight = torch.randn(8, 16)
++        remapped = list(_remap_lora_base_weights(root, [
++            ("wrapped.weight", weight),
++            ("plain.weight", weight),
++            ("missing.weight", weight),
++        ]))
++        self.assertEqual([name for name, _ in remapped], [
++            "wrapped.base.weight",
++            "plain.weight",
++            "missing.weight",
++        ])
++
+     def test_vllm_qwen4_engram_and_delayed_hc_mixer_slot(self) -> None:
+         try:
+             import torch
+diff --git a/vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen4_exp.py b/vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen4_exp.py
+index a0fcc93..4f669f6 100644
+--- a/vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen4_exp.py
++++ b/vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen4_exp.py
+@@ -410,6 +410,19 @@ def _attach_qwen4_layer_loras(
+     return n_attached
+ 
+ 
++def _remap_lora_base_weights(module: nn.Module, weights):
++    for name, weight in weights:
++        if name.endswith(".weight"):
++            projection_name = name[: -len(".weight")]
++            try:
++                projection = module.get_submodule(projection_name)
++            except (AttributeError, KeyError):
++                projection = None
++            if isinstance(projection, SlicedLoRALinear):
++                name = f"{projection_name}.base.weight"
++        yield name, weight
++
++
+ def _build_qwen4_loop_classes(
+     *,
+     vq4_module: Any,
+@@ -1153,7 +1166,7 @@ def _build_qwen4_loop_classes(
+                 self,
+                 ignore_unexpected_suffixes=ignored_sfx if ignored_sfx else None,
+             )
+-            loaded = loader.load_weights(weights, mapper=mapper)
++            loaded = loader.load_weights(_remap_lora_base_weights(self, mapper.apply(weights)))
+             propagate_loop_pass_kv_scales(
+                 self.model.layers,
+                 self.model.loop_pass_layers,

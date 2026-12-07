@@ -9,6 +9,132 @@
     "gpu_count": 2
   },
   "llm": {
+    "Qwen4-Mix": {
+      "repo": "Qwen/Qwen4-35B-A3B",
+      "engine": "vllm",
+      "min_gpus": 1,
+      "variants": {
+        "bf16": 73
+      },
+      "ctx_default": 1048576,
+      "max_ctx": 1048576,
+      "think": true,
+      "desc": "Looped-Qwen4-35B-A3B BF16，中间16层循环T=3，单路1M上下文工程推理服务",
+      "menu_brief": "[视觉·图+视频] Looped Qwen4 BF16，L12-L27循环T=3，单路1M上下文",
+      "gw": {
+        "gpus": "0",
+        "variant": "bf16",
+        "util": 0.99,
+        "preflight_margin_mb": 0,
+        "max_len": 1048576,
+        "max_num_seqs": 1,
+        "image": "looped-qwen4-vllm:local",
+        "tool_call_parser": "qwen4",
+        "reasoning_parser": "qwen4",
+        "env": {
+          "VLLM_LOOPED_CKPT": "/models/looped-qwen4-adapter/ckpt_best_alesha_v3.safetensors",
+          "VLLM_LOOPED_NUM_PASSES": "3",
+          "VLLM_LOOPED_CD_OMEGA": "0.0",
+          "VLLM_LOOPED_CD_REF": "first",
+          "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
+          "VLLM_CACHE_ROOT": "/root/.cache/looped-qwen4"
+        },
+        "extra_args": [
+          "--tokenizer-mode",
+          "qwen4",
+          "--dtype",
+          "bfloat16",
+          "--trust-remote-code",
+          "--hf-overrides",
+          "{\"architectures\":[\"LoopedQwen4MoeForConditionalGeneration\"]}",
+          "--worker-extension-cls",
+          "vllm_looped_qwen38.worker_ext.LoopedWorkerExtension",
+          "--kv-cache-dtype",
+          "fp8",
+          "--attention-config",
+          "{\"indexer_kv_dtype\":\"fp8\"}",
+          "--engram-config",
+          "{\"cpu_offload\":true}",
+          "--additional-config",
+          "{\"gdn_prefill_backend\":\"triton\"}",
+          "--compilation-config",
+          "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}",
+          "--no-enable-prefix-caching"
+        ]
+      },
+      "capabilities": {
+        "input_modalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "streaming": true,
+        "tool_calls": true,
+        "structured_outputs": true,
+        "reasoning": true,
+        "vision": true,
+        "video_input": true
+      }
+    },
+    "qwen4-35b-a3b": {
+      "repo": "Qwen/Qwen4-35B-A3B",
+      "repo_fp8": "Qwen/Qwen4-35B-A3B-FP8",
+      "engine": "vllm",
+      "min_gpus": 1,
+      "variants": {
+        "bf16": 73,
+        "fp8": 40
+      },
+      "ctx_default": 1048576,
+      "max_ctx": 1048576,
+      "kv_tokens_per_gb": 138717,
+      "think": true,
+      "desc": "Qwen4 首个开源权重：35B MoE 激活3B + 20B n-gram + 2B MTP，原生1M上下文，BF16高质量单卡版",
+      "menu_brief": "[视觉·图+视频] 【Qwen4最新】BF16原版权重，35B-A3B，原生1M上下文，NVFP4 KV + MTP",
+      "gw": {
+        "gpus": "1",
+        "variant": "bf16",
+        "util": 0.92,
+        "max_len": 1048576,
+        "max_num_seqs": 16,
+        "image": "vllm/vllm-openai:qwen4",
+        "tool_call_parser": "qwen4",
+        "reasoning_parser": "qwen4",
+        "env": {
+          "VLLM_USE_RUST_FRONTEND": "1",
+          "VLLM_ENGINE_READY_TIMEOUT_S": "3600"
+        },
+        "extra_args": [
+          "--trust-remote-code",
+          "--enable-prefix-caching",
+          "--kv-cache-dtype",
+          "nvfp4",
+          "--attention-config.indexer_kv_dtype",
+          "fp8",
+          "--speculative-config",
+          "{\"method\":\"mtp\",\"num_speculative_tokens\":3,\"index_share_for_mtp_iteration\":true}"
+        ]
+      },
+      "capabilities": {
+        "input_modalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "streaming": true,
+        "tool_calls": true,
+        "structured_outputs": true,
+        "reasoning": true,
+        "vision": true,
+        "video_input": true
+      }
+    },
     "qwen3.8-27b": {
       "repo": "Qwen/Qwen3.8-27B",
       "engine": "vllm",
@@ -196,6 +322,66 @@
           "4.0",
           "--yarn-orig-ctx",
           "262144"
+        ]
+      },
+      "capabilities": {
+        "input_modalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "streaming": true,
+        "tool_calls": true,
+        "structured_outputs": true,
+        "reasoning": true,
+        "vision": true,
+        "video_input": true
+      }
+    },
+    "glm5.3-flash": {
+      "repo": "RedHatAI/GLM-5.3-Flash-NVFP4",
+      "engine": "vllm",
+      "min_gpus": 2,
+      "pool_util": 0.989,
+      "variants": {
+        "nvfp4": 177
+      },
+      "ctx_default": 98304,
+      "max_ctx": 1048576,
+      "served_max_ctx": 98304,
+      "think": true,
+      "desc": "GLM-5.3-Flash 320B MoE（每 token 激活 18B），RedHatAI NVFP4，仅 MoE 专家权重/激活量化，双卡 Blackwell 可跑的最高质量档",
+      "menu_brief": "[视觉·图+视频] 【GLM旗舰】320B-A18B NVFP4，双卡独占，96K上下文（纯GPU实测档）",
+      "gw": {
+        "gpus": "0,1",
+        "util": 0.989,
+        "preflight_margin_mb": 256,
+        "max_len": 98304,
+        "max_num_seqs": 2,
+        "image": "cstechdev/vllm:glm53-flash-nope-sm120-cu130-20260826-r1",
+        "tool_call_parser": "glm47",
+        "reasoning_parser": "glm45",
+        "env": {
+          "VLLM_ENGINE_READY_TIMEOUT_S": "3600",
+          "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
+          "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
+          "NCCL_P2P_DISABLE": "1",
+          "NCCL_IB_DISABLE": "1"
+        },
+        "extra_args": [
+          "--kv-cache-dtype",
+          "fp8",
+          "--block-size",
+          "256",
+          "--disable-custom-all-reduce",
+          "--moe-backend",
+          "flashinfer_cutlass",
+          "--no-enable-flashinfer-autotune",
+          "--max-num-batched-tokens",
+          "2048"
         ]
       },
       "capabilities": {

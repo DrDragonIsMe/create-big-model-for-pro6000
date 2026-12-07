@@ -34,6 +34,9 @@ services:
       - ${DSH_LIFT_DIR:-/home/pc/.dsh-lift}:/run/dsh-lift
       # 容器内路径必须等于宿主机路径：网关要把该路径原样传给后端容器的 bind
       - ${HOST_ROOT:-/home/pc/AI}/models/llm:${HOST_ROOT:-/home/pc/AI}/models/llm:ro
+      # 闲置模型权重迁到外置盘后，llm 下对应目录是指向这里的软链；
+      # 网关容器按宿主原样路径做 isdir/realpath 判断，必须同路径挂进来
+      - ${EXT_MODELS_ROOT:-/home/pc/4T/AI-models}:${EXT_MODELS_ROOT:-/home/pc/4T/AI-models}:ro
     deploy:
       resources:
         reservations:

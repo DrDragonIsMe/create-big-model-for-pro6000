@@ -291,10 +291,11 @@ echo "==> 准备镜像"
 # 网关镜像随 scripts/gateway.py 显式重建：compose up 的隐式构建在镜像已存在时会复用旧代码
 docker build -q -f docker/gateway/Dockerfile -t ai-gateway:local . >/dev/null
 if [[ "${LLM_ENGINE}" == "vllm" ]]; then
-  if docker image inspect vllm/vllm-openai:latest >/dev/null 2>&1; then
-    echo "✓ 本地已有 vLLM 镜像，跳过拉取"
+  vllm_image="$(python3 -c 'import json,sys; d=json.load(open("models.json"))["llm"][sys.argv[1]]; print(d.get("gw",{}).get("image","vllm/vllm-openai:latest"))' "$LLM_NAME")"
+  if docker image inspect "$vllm_image" >/dev/null 2>&1; then
+    echo "✓ 本地已有 vLLM 镜像 $vllm_image，跳过拉取"
   else
-    docker pull vllm/vllm-openai:latest
+    docker pull "$vllm_image"
   fi
 else
   if docker image inspect ghcr.io/ggml-org/llama.cpp:server-cuda >/dev/null 2>&1; then

@@ -117,13 +117,16 @@ EOF
   # MANAGE_RUN_AS：console agent 容器内是 root，直接 id -u 会把宿主 models/ 文件下成 root-owned；
   # agent 按 models 目录真实属主注入该变量。宿主手跑时未设置，行为与从前完全一致。
   docker run --rm \
+    --network "${MANAGE_NETWORK:-bridge}" \
     --user "${MANAGE_RUN_AS:-$(id -u):$(id -g)}" \
     -v "$PWD/models:/models" -v "$JOB:/job.json:ro" -v "$PWD/scripts:/opt:ro" \
     -e HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}" \
     -e HF_TOKEN="${HF_TOKEN:-}" -e HF_HUB_ENABLE_HF_TRANSFER=1 \
+    -e HTTP_PROXY -e HTTPS_PROXY -e ALL_PROXY -e NO_PROXY \
+    -e http_proxy -e https_proxy -e all_proxy -e no_proxy \
     -e HF_HOME=/models/.hf-cache -e HOME=/tmp -e PIP_CACHE_DIR=/tmp/pip-cache \
     -e PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
-    python:3.12-slim bash -c "pip install -q huggingface_hub hf_transfer hf_xet && python3 /opt/hf_fetch.py /job.json"
+    python:3.12-slim bash -c "pip install -q huggingface_hub hf_transfer hf_xet socksio && python3 /opt/hf_fetch.py /job.json"
   rm -f "$JOB"
   echo "==> 完成: $name"
   # LLM 下完后以模型文件为准自动校准 models.json（think / max_ctx / 工具格式）

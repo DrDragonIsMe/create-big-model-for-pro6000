@@ -4,7 +4,7 @@
 每个模型三项检查：
 1. 普通问答：content 必须非空（回归"只返回 thinking/正文为空"事故）；
    非思考模型不应返回 reasoning 字段；思考模型思考应被分离到 reasoning 字段。
-2. 工具调用：模型应通过 qwen3_xml parser 产出结构化 tool_calls。
+2. 工具调用：模型应通过 gw.tool_call_parser 配置的解析器产出结构化 tool_calls。
 3. max_tokens 钳制：max_tokens 拉满上下文上限也必须放行（回归"67K/256K
    就被误触发 compact"事故——vLLM 对 prompt+max_tokens 超限一律 400）。
 
