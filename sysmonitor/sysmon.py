@@ -21,6 +21,8 @@
 
 快捷键：
     q / Esc    退出
+    M          模型管理：选模型与布局（单卡/多卡 TP/每卡一副本负载均衡）加载、
+               卸载单模型、全部卸载——全部经网关 /v1/gateway/* API，只改当次运行
     Space      暂停/继续数据采样（数据与动效一起冻结便于读数，墙钟继续）
     A          开/关动画（脉冲、转圈、spinner）
     P          进程表排序：显存 → %CPU → %MEM 循环
@@ -45,6 +47,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 
 import psutil
@@ -138,6 +141,32 @@ _last_active: dict[str, float] = {}     # 每模型最后一次「有活动」�
 GATEWAY_CONNECTED = False
 
 
+def _pending_load_backends(gateway: str, timeout: float) -> dict[str, dict]:
+    """容器登记前的加载窗口，从活动操作还原待显示的模型。"""
+    try:
+        with _no_proxy_opener.open(gateway.rstrip("/") + "/v1/gateway/ops",
+                                   timeout=max(2.0, timeout)) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return {}
+    pending = {}
+    for op in data.get("ops") or []:
+        name = op.get("model")
+        if (op.get("kind") != "load" or not name
+                or op.get("status") not in ("queued", "running")):
+            continue
+        b = op.get("backend") or {}
+        pending[name] = {
+            "engine": b.get("engine", "?"),
+            "gpus": b.get("gpus") or op.get("target_gpus") or [],
+            "in_flight": b.get("in_flight", 0),
+            "slots": b.get("slots"),
+            "status": "loading",
+            "tokens": None,
+        }
+    return pending
+
+
 def get_llm_models(gateway: str = DEFAULT_GATEWAY, timeout: float = 0.6) -> list[dict]:
     """从网关读取已加载模型，本地差分当前速率并记录空闲时长。"""
     global GATEWAY_CONNECTED
@@ -155,7 +184,10 @@ def get_llm_models(gateway: str = DEFAULT_GATEWAY, timeout: float = 0.6) -> list
 
     now = time.time()
     models = []
-    for name, b in (data.get("backends") or {}).items():
+    backend_data = data.get("backends") or {}
+    if not backend_data:
+        backend_data = _pending_load_backends(gateway, timeout)
+    for name, b in backend_data.items():
         tokens = b.get("tokens") or {}
         total = tokens.get("generation_total")
         rate = None
@@ -787,7 +819,7 @@ def panel_llm(stdscr, y, x, w, models, max_rows, frame):
         name = clip(m["name"], 30)
         put(stdscr, y, x + 2, name, cpair(PAIR_MODEL, True), disp_width(name))
         cx = x + 2 + disp_width(name) + 1
-        meta = f"{('vLLM' if m['engine'] == 'vllm' else 'llama')} ·GPU{m['gpus']}"
+        meta = f"{('vLLM' if m['engine'] == 'vllm' else 'llama' if m['engine'] == 'llamacpp' else m['engine'])} ·GPU{m['gpus']}"
         put(stdscr, y, cx, meta, cpair(PAIR_DIM), disp_width(meta))
         cx += disp_width(meta) + 2
 
@@ -1222,7 +1254,7 @@ def draw(stdscr, samples, interval, frame, theme_warn=None):
     theme_name = (THEME or {}).get("name", "catppuccin-mocha")
     pause_tag = " ⏸已暂停 " if PAUSED else ""
     anim_tag = "动效开" if ANIM else "动效关"
-    status = (f" q 退出  Space 暂停  A 动画  P 进程排序  T/⇧T 主题"
+    status = (f" q 退出  M 模型管理  Space 暂停  A 动画  P 进程排序  T/⇧T 主题"
               f" | {pause_tag}{anim_tag}"
               f" 刷新 {interval:.1f}s 主题 {theme_name}"
               f" · ▰▱=当前值仪表 绿黄红=压力分级 蓝=容量占用")
@@ -1285,9 +1317,204 @@ def render(stdscr, interval, gateway=DEFAULT_GATEWAY, theme_warn=None):
             ANIM = not ANIM
         elif key in (ord("P"),):                 # 进程表排序循环：显存→CPU→MEM
             cycle_proc_sort()
+        elif key in (ord("M"), ord("m")):        # 模型管理（加载布局/卸载，走网关 API）
+            model_manager(stdscr, gateway)
+            stdscr.nodelay(True)
+            stdscr.timeout(120)
+            samples = None                       # 返回后强制重绘主画面
         elif key in (curses.KEY_RESIZE,):
             curses.update_lines_cols()
             samples = None                       # 立即重绘适配新尺寸
+
+
+# ─── 模型管理（M 键）：轻耦合，业务逻辑全在网关 /v1/gateway/* API ──
+
+def gw_api(gateway, path, payload=None, timeout=20):
+    """调网关管理 API，返回 (data, error)。sysmonitor 不实现任何加载/卸载逻辑。"""
+    url = gateway.rstrip("/") + "/v1/gateway/" + path
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data,
+                                 method="POST" if data is not None else "GET",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with _no_proxy_opener.open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", errors="replace")), None
+    except urllib.error.HTTPError as e:
+        try:
+            j = json.loads(e.read().decode("utf-8", errors="replace"))
+            return None, (j.get("error") or {}).get("message") or str(e)
+        except Exception:
+            return None, str(e)
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _mm_confirm(stdscr, h, w, text):
+    put(stdscr, h - 2, 0, clip(text + "  [y 确认 / 其他键取消]", w - 1),
+        cpair(PAIR_WARN, True))
+    stdscr.refresh()
+    stdscr.timeout(-1)
+    key = stdscr.getch()
+    stdscr.timeout(150)
+    return key in (ord("y"), ord("Y"))
+
+
+def model_manager(stdscr, gateway):
+    """全屏模型管理：选模型 → 选布局（单卡/TP/每卡一副本）→ 加载/卸载。
+
+    只调网关 API（modes/load/unload/unload_all/ops），加载为异步操作，
+    进度轮询 ops/{request_id}；退出界面不影响网关侧正在执行的操作。"""
+    stdscr.timeout(150)
+    cat, names = {}, []
+    sel, msel, focus = 0, 0, 0
+    op_id, status_msg = None, "正在读取网关布局目录…"
+    next_poll = 0.0
+
+    def refresh():
+        nonlocal cat, names, sel, msel
+        data, err = gw_api(gateway, "modes")
+        if err:
+            return f"布局目录读取失败：{err}"
+        cat = data.get("models") or {}
+        names = sorted(cat)
+        sel = min(sel, max(0, len(names) - 1))
+        msel = default_msel()
+        return None if names else "网关未返回任何已下载模型"
+
+    def default_msel():
+        return next((i for i, m in enumerate(cur_modes()) if m.get("active")), 0)
+
+    def cur_modes():
+        return (cat.get(names[sel], {}).get("modes") or []) if names else []
+
+    status_msg = refresh() or "就绪"
+    while True:
+        now = time.monotonic()
+        if op_id and now >= next_poll:
+            next_poll = now + 2.0
+            o, err = gw_api(gateway, "ops/" + op_id, timeout=5)
+            if err:
+                status_msg, op_id = f"操作状态查询失败：{err}", None
+            else:
+                o = o.get("op") or o
+                status_msg = (f"[{o.get('kind')}] {o.get('model')} · "
+                              f"{o.get('stage') or o.get('status')} — {o.get('detail') or ''}")
+                if o.get("status") in ("success", "failed"):
+                    op_id = None
+                    status_msg = ("✓ " if o["status"] == "success" else "✗ ") + status_msg
+                    refresh()
+
+        h, w = stdscr.getmaxyx()
+        stdscr.erase()
+        put(stdscr, 0, 0, clip(" 模型管理（经网关 API · 只改当次运行，不写 models.json）", w - 1),
+            cpair(PAIR_MODEL, True))
+        lw = min(36, max(24, w // 3))               # 左栏模型列表宽
+        list_h = h - 6
+        start = max(0, min(sel - list_h + 1, len(names) - list_h)) if len(names) > list_h else 0
+        for i, name in enumerate(names[start:start + list_h], start):
+            attr = curses.A_REVERSE if i == sel and focus == 0 else curses.A_NORMAL
+            tag = ""
+            act = cat.get(name, {}).get("active") or {}
+            if act.get("source") == "backend":
+                tag = " ●"
+            put(stdscr, 2 + i - start, 0, clip((" ▶" if i == sel else "  ") + name + tag, lw - 1), attr)
+        put(stdscr, 1, 0, clip(" 模型（●=已加载）", lw - 1), cpair(PAIR_DIM))
+        put(stdscr, 1, lw + 1, " 布局模式", cpair(PAIR_DIM))
+        vline(stdscr, lw, 1, h - 4)
+        modes = cur_modes()
+        msel = min(msel, max(0, len(modes) - 1))
+        row = 2
+        for i, m in enumerate(modes):
+            if row >= h - 4:
+                break
+            attr = curses.A_REVERSE if i == msel and focus == 1 else curses.A_NORMAL
+            tags = []
+            if (m.get("tp") or 1) > 1:
+                tags.append(f"TP={m['tp']}")
+            if (m.get("replicas") or 1) > 1:
+                tags.append(f"副本×{m['replicas']}")
+            if m.get("gpus"):
+                tags.append("GPU " + ",".join(str(g) for g in m["gpus"]))
+            if m.get("video_coexist"):
+                tags.append("可共存视频")
+            if m.get("active"):
+                tags.append("当前")
+            head = (" ▶" if i == msel else "  ") + m.get("label", m.get("id", ""))
+            put(stdscr, row, lw + 2, clip(head, w - lw - 4), attr)
+            put(stdscr, row + 1, lw + 4,
+                clip(("[" + " · ".join(tags) + "] " if tags else "") + (m.get("note") or ""),
+                     w - lw - 6), cpair(PAIR_DIM))
+            if m.get("ctx_gain_requires_host") and m.get("host_command"):
+                put(stdscr, row + 2, lw + 4,
+                    clip("ctx 上限需宿主执行: " + m["host_command"], w - lw - 6),
+                    cpair(PAIR_WARN))
+                row += 1
+            row += 2
+        put(stdscr, h - 3, 0,
+            clip(" ↑↓ 选择  ←→ 切栏  Enter 加载布局  u 卸载模型  U 全部卸载  r 刷新  q/Esc 返回", w - 1),
+            cpair(PAIR_DIM))
+        put(stdscr, h - 2, 0, clip(" " + status_msg, w - 1),
+            cpair(PAIR_CRIT if status_msg.startswith(("✗", "布局目录读取失败", "操作状态查询失败"))
+                  else PAIR_OK if status_msg.startswith("✓") else PAIR_DIM, True))
+        stdscr.refresh()
+
+        key = stdscr.getch()
+        if key in (ord("q"), ord("Q"), 27):
+            return
+        elif key in (curses.KEY_UP, ord("k")):
+            if focus == 0:
+                sel = max(0, sel - 1)
+            else:
+                msel = max(0, msel - 1)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            if focus == 0:
+                sel = min(max(0, len(names) - 1), sel + 1)
+                msel = default_msel()
+            else:
+                msel = min(max(0, len(modes) - 1), msel + 1)
+        elif key in (curses.KEY_RIGHT, ord("l"), 9):
+            focus = 1 if modes else 0
+        elif key in (curses.KEY_LEFT, ord("h")):
+            focus = 0
+        elif key == ord("r"):
+            status_msg = refresh() or "目录已刷新"
+        elif key in (10, 13, curses.KEY_ENTER):
+            if focus == 0:
+                focus = 1 if modes else 0
+            elif not op_id and names and msel < len(modes):
+                m = modes[msel]
+                if not m.get("runnable_via_load"):
+                    status_msg = "✗ 该布局不可直接加载（卡数不足）"
+                    continue
+                payload = {"model": names[sel], "wait": False}
+                if m.get("id") != "auto":
+                    payload["mode"] = m["id"]
+                r, err = gw_api(gateway, "load", payload, timeout=30)
+                if err:
+                    status_msg = f"✗ 加载失败：{err}"
+                else:
+                    op_id = r.get("request_id") or (r.get("op") or {}).get("request_id")
+                    status_msg = f"加载 {names[sel]}（{m['id']}）已提交" + (
+                        "" if op_id else "：" + str(r.get("detail") or "已就绪"))
+        elif key == ord("u") and names and not op_id:
+            name = names[sel]
+            if _mm_confirm(stdscr, h, w, f"卸载 {name}？（正忙会被网关拒绝）"):
+                r, err = gw_api(gateway, "unload", {"model": name}, timeout=120)
+                if err:
+                    status_msg = f"✗ 卸载失败：{err}"
+                else:
+                    status_msg = "✓ " + str((r.get("op") or r).get("detail") or name + " 已卸载")
+                    refresh()
+        elif key == ord("U") and not op_id:
+            if _mm_confirm(stdscr, h, w, "卸载全部空闲模型？（正忙/加载中跳过）"):
+                r, err = gw_api(gateway, "unload_all", {}, timeout=120)
+                if err:
+                    status_msg = f"✗ 全部卸载失败：{err}"
+                else:
+                    un = ", ".join(r.get("unloaded") or []) or "无"
+                    busy = ", ".join(b.get("model", "?") for b in r.get("busy") or [])
+                    status_msg = f"✓ 已卸载：{un}" + (f" · 正忙跳过：{busy}" if busy else "")
+                    refresh()
 
 
 THEME_WARN_C = [None]

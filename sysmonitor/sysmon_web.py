@@ -14,6 +14,9 @@ API：
     GET /api/snapshot       最新一帧全量数据（JSON）
     GET /api/themes         可用主题列表
     GET /api/theme?name=X   主题角色色（已转 hex，供前端设 CSS 变量）
+    ANY /api/gw/<path>      网关管理 API 轻量代理 → {gateway}/v1/gateway/<path>
+                            （modes/load/unload/unload_all/ops/status/gpus，
+                            业务逻辑全在网关，这里只做转发；模型管理面板使用）
 """
 
 from __future__ import annotations
@@ -21,10 +24,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -161,8 +167,45 @@ _STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
 
 
 class Handler(BaseHTTPRequestHandler):
+    gateway = sysmon.DEFAULT_GATEWAY                 # main() 按 --gateway 覆盖
+
+    # 只允许网关管理端点的白名单（防任意路径代理）
+    _GW_PATH = re.compile(
+        r"^(?:modes|load|unload|unload_all|status|gpus|ops|ops/[A-Za-z0-9_-]+)$")
+
     def log_message(self, *a):
         pass                                        # 安静模式
+
+    def _proxy_gateway(self, method: str):
+        u = urllib.parse.urlparse(self.path)
+        sub = u.path[len("/api/gw/"):]
+        if not self._GW_PATH.match(sub):
+            self._json({"error": {"message": f"不允许的网关路径: {sub}"}}, 403)
+            return
+        url = f"{self.gateway.rstrip('/')}/v1/gateway/{sub}"
+        if u.query:
+            url += "?" + u.query
+        body = None
+        if method == "POST":
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = 0
+            body = self.rfile.read(n) if n else b"{}"
+        # load(wait=false)/unload 会同步删容器，给足超时；GET modes 要跑 nvidia-smi
+        timeout = 120 if method == "POST" else 20
+        req = urllib.request.Request(
+            url, data=body, method=method,
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                self._send(r.status, r.read(),
+                           "application/json; charset=utf-8")
+        except urllib.error.HTTPError as e:           # 网关 4xx/5xx 原样透传
+            self._send(e.code, e.read(), "application/json; charset=utf-8")
+        except Exception as e:
+            self._json({"error": {"message":
+                f"网关不可达（{self.gateway}）：{type(e).__name__}: {e}"}}, 502)
 
     def _send(self, code: int, body: bytes, ctype: str, cache="no-store"):
         self.send_response(code)
@@ -181,6 +224,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
+        if u.path.startswith("/api/gw/"):
+            self._proxy_gateway("GET")
+            return
         if u.path in _STATIC:
             fn, ctype = _STATIC[u.path]
             p = WEB_DIR / fn
@@ -208,6 +254,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(404, b"not found", "text/plain")
 
+    def do_POST(self):
+        if self.path.startswith("/api/gw/"):
+            self._proxy_gateway("POST")
+            return
+        self._send(404, b"not found", "text/plain")
+
 
 def main():
     ap = argparse.ArgumentParser(description="sysmonitor Web GUI（数据与 CLI 一致）")
@@ -224,6 +276,7 @@ def main():
     t = threading.Thread(target=sampler_loop, args=(args.gateway, args.interval),
                          daemon=True)
     t.start()
+    Handler.gateway = args.gateway
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"sysmonitor Web  →  http://{socket.gethostname() or 'localhost'}:{args.port}/"
           f"（网关 {args.gateway}，采样 {args.interval}s）")

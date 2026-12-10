@@ -8,7 +8,7 @@
 <script>
 (()=>{const mode=localStorage.getItem("sysmonAppearance")||"auto";const dark=mode==="auto"?matchMedia("(prefers-color-scheme: dark)").matches:mode!=="light";document.documentElement.dataset.theme=dark?"dark":"light";})();
 </script>
-<link rel="stylesheet" href="style.css?v=9">
+<link rel="stylesheet" href="style.css?v=10">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>📈</text></svg>">
 </head>
 <body>
@@ -34,6 +34,14 @@
     <div id="llmBody"></div>
   </section>
 
+  <section class="card wide" id="modelCard">
+    <h2>模型管理 <span class="sub dim">经网关 API 加载 / 卸载 · 布局：单卡 / 多卡 TP / 每卡一副本负载均衡</span>
+      <span class="sortbtns"><button id="mmRefreshBtn" title="重新拉取模型与布局目录">↻ 刷新</button><button id="mmUnloadAllBtn" class="danger" title="卸载全部空闲模型（正忙的跳过）">全部卸载</button></span>
+    </h2>
+    <div id="mmBody"><div class="dim small">正在读取网关布局目录…</div></div>
+    <div id="mmOpbar" class="mm-opbar" hidden></div>
+  </section>
+
   <div class="row3">
     <section class="card" id="cpuCard"><h2>CPU <span class="sub dim" id="cpuMeta"></span></h2><div class="gauge" id="cpuTotal"></div><div id="cores" class="cores"></div><div class="dim small" id="coresLabel"></div></section>
     <section class="card" id="sysCard"><h2>内存与存储</h2><div id="sysBody"></div></section>
@@ -57,6 +65,6 @@
 </main>
 
 <footer id="statusbar"><span>Space 暂停 · P 进程排序 · T 切主题</span><span id="refreshInfo"></span><span id="errInfo" class="crit"></span></footer>
-<script src="app.js?v=9"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>

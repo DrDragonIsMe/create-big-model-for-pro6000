@@ -46,12 +46,28 @@ python3 sysmon.py --list-themes         # 列出全部主题
 
 | 键 | 作用 |
 |---|---|
+| `M` / `m` | 模型管理：选模型与布局（单卡 / 多卡 TP / 每卡一副本负载均衡）加载、卸载单模型、全部卸载——全部经网关 API，只改当次运行，不写 models.json |
 | `Space` | 暂停/继续数据采样（数据与动效全冻结便于读数；标题墙钟继续走） |
 | `A` / `a` | 开/关动画（脉冲、转圈、仪表微光、网速箭头、数值滑行；关闭即回退精确静态值） |
 | `P` | 进程表排序循环：显存 → %CPU → %MEM |
 | `T` | 下一个配色主题 |
 | `Shift+Tab` | 上一个配色主题 |
 | `q` / `Esc` | 退出 |
+
+### 模型管理（M 键，与 Web 面板同源）
+
+按 `M` 进入全屏模型管理界面，与网关**轻耦合**：所有能力都是调用网关
+`/v1/gateway/*` API（`modes` / `load` / `unload` / `unload_all` / `ops`），
+sysmonitor 不实现任何加载/卸载逻辑；网关新增布局模式时界面自动可用。
+
+- 左栏选模型（● = 已加载），右栏选布局：`dual` 单卡（可与视频并存）、`tp` 多卡单引擎
+  （整池换单请求上下文）、`replica` 每卡一副本（聚合吞吐≈×卡数）、`auto` 按 models.json 缺省
+- `↑↓` 选择、`←→` 切栏、`Enter` 按选中布局异步加载（状态行轮询 `ops/{request_id}` 进度）、
+  `u` 卸载选中模型、`U` 全部卸载（均有 `y` 确认；正忙/加载中的后端网关会拒绝或跳过）、
+  `r` 刷新目录、`q`/`Esc` 返回监控主画面
+- 布局标注 `ctx 上限需宿主执行` 时，须先在宿主跑对应 `start.sh` 命令落 `gw.max_len` 再加载才有增益；
+  这里的加载只改当次运行，持久化（写 models.json）仍走 `start.sh --tp/--replicas`
+- 退出管理界面不影响网关侧正在执行的加载；网关离线时其余监控面板照常
 
 ### 动效设计（参考 btop/htop 惯例，克制不扰读）
 
@@ -153,8 +169,14 @@ python3 sysmon_web.py --gateway http://192.168.0.103:8000
   宽度缓动 = CLI 的 ease-out 平滑，网速箭头流动、Prompt braille 转圈、生成脉冲、排队闪烁一应俱全
 - **同快捷键**：`Space` 暂停（画面冻结后台仍采样）、`P` 进程排序循环、`T` 在浅色与暗色配色间循环；也可用顶栏“外观 / 配色”下拉与按钮
 - **主题与告警**：读取 `themes/*.json`（含自定义），7 套暗色精选底色与 CLI 同名主题同色系，另有 `catppuccin-latte` 浅色；支持 `?theme=nord` 或 `?theme=light` 直链分享。Web 健康告警默认压缩为一行状态条，显示温度 83°C（预警）/88°C（严重）、压力 85%、排队与网关离线分级统计；点击“详情”展开完整告警列表
+- **模型管理面板**（与 CLI 的 `M` 键同源）：左侧模型列表（运行状态每秒随快照刷新），右侧该模型的
+  布局目录（单卡 / 多卡 TP / 每卡一副本负载均衡 / auto，含 note、ctx 与"当前布局"标记）；
+  「按选中布局加载」走异步 `load(wait=false)` + 状态条轮询 `ops/{id}`，「卸载该模型」「全部卸载」
+  （浏览器确认框）分别调 `unload` / `unload_all`。全部经 `ANY /api/gw/<path>` 轻量代理转发到网关
+  `/v1/gateway/<path>`（白名单：modes/load/unload/unload_all/ops/status/gpus，4xx/5xx 原样透传），
+  业务逻辑全在网关，只改当次运行、不写 models.json
 - 网关离线时看板明确横幅提示，其余面板照常
-- API：`GET /api/snapshot`（全量 JSON）、`/api/themes`、`/api/theme?name=`；可对接其它仪表盘
+- API：`GET /api/snapshot`（全量 JSON）、`/api/themes`、`/api/theme?name=`；`ANY /api/gw/*`（网关管理代理）；可对接其它仪表盘
 
 ### DGX Spark 双机模式（独立栈）
 

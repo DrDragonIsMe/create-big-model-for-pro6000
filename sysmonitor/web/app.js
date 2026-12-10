@@ -259,8 +259,8 @@ function renderLlm(snap) {
       body.appendChild(row);
     }
     $(".m-name", row).textContent = m.name;
-    $(".m-meta", row).textContent =
-      `${m.engine === "vllm" ? "vLLM" : "llama"} · GPU ${m.gpus} · ${m.status}`;
+    const engine = m.engine === "vllm" ? "vLLM" : m.engine === "llamacpp" ? "llama" : (m.engine || "?");
+    $(".m-meta", row).textContent = `${engine} · GPU ${m.gpus} · ${m.status}`;
     const t = Number(m.rate) || 0, p = Number(m.prompt_rate) || 0;
     const tEl = $(".rate.t b", row), pEl = $(".rate.p b", row);
     tEl.textContent = t > 0 ? t.toFixed(1) : "--";
@@ -475,6 +475,208 @@ function renderTop(snap) {
     paused ? "⏸ 已暂停（画面冻结，后台仍在采样）" : `数据 ${age.toFixed(1)}s 前 · ${(intervalMs / 1000).toFixed(1)}s 自动刷新`;
 }
 
+/* ── 模型管理（轻耦合：全部经 /api/gw/* 代理调网关 API，业务逻辑在网关）── */
+const mm = { catalog: null, selected: null, mode: null, op: null, busy: false };
+
+async function gwApi(path, payload) {
+  const opt = payload == null ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  };
+  const r = await fetch("/api/gw/" + path, opt);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error?.message || `网关返回 ${r.status}`);
+  return j;
+}
+
+function mmSetOp(html, cls = "") {
+  const bar = $id("mmOpbar");
+  bar.hidden = !html;
+  bar.className = "mm-opbar " + cls;
+  bar.innerHTML = html || "";
+}
+
+function mmSetBusy(v) {
+  mm.busy = v;
+  $id("mmRefreshBtn").disabled = v;
+  $id("mmUnloadAllBtn").disabled = v;
+  $id("mmBody").querySelectorAll("button,input").forEach((b) => (b.disabled = v));
+}
+
+async function mmRefresh(keepSelection = true) {
+  try {
+    const cat = await gwApi("modes");
+    mm.catalog = cat.models || {};
+    const names = Object.keys(mm.catalog);
+    if (!keepSelection || !names.includes(mm.selected)) {
+      const running = (lastSnap?.models || []).map((m) => m.name);
+      mm.selected = names.find((n) => running.includes(n)) || names[0] || null;
+      mm.mode = null;
+    }
+    mmRender();
+  } catch (e) {
+    $id("mmBody").innerHTML =
+      `<div class="banner">⚠ 布局目录读取失败：${escHTML(e.message)}<br>
+       <span class="dim small">模型管理依赖网关 /v1/gateway/* API；监控面板其余功能不受影响</span></div>`;
+  }
+}
+
+function mmRender() {
+  const body = $id("mmBody"), names = Object.keys(mm.catalog || {});
+  if (!names.length) {
+    body.innerHTML = `<div class="dim small">网关未返回任何已下载模型</div>`;
+    return;
+  }
+  const running = {};
+  for (const m of lastSnap?.models || []) running[m.name] = m;
+  const rows = names.map((n) => {
+    const c = mm.catalog[n], rt = running[n];
+    const st = rt ? rt.status : "未加载";
+    const stCls = rt ? (rt.status === "loading" ? "warn-txt" : "ok-txt") : "dim";
+    const act = c.active || {};
+    const layout = rt
+      ? `GPU ${rt.gpus}${(act.replicas || 1) > 1 ? ` · 副本×${act.replicas}` : (act.tp || 1) > 1 ? ` · TP=${act.tp}` : ""}`
+      : "";
+    return `<button class="mm-model ${n === mm.selected ? "on" : ""}" data-model="${escHTML(n)}">
+      <span class="mm-mname">${escHTML(n)}</span>
+      <span class="mm-mstat ${stCls}">${st}</span>
+      <span class="mm-mlayout dim">${escHTML(layout)}</span></button>`;
+  }).join("");
+
+  let detail = `<div class="dim small">选择一个模型查看可用布局</div>`;
+  const c = mm.catalog[mm.selected];
+  if (c) {
+    const modes = c.modes || [];
+    if (!mm.mode || !modes.some((m) => m.id === mm.mode)) {
+      mm.mode = (modes.find((m) => m.active) || modes[0] || {}).id || null;
+    }
+    const items = modes.map((m) => {
+      const tags = [];
+      if (m.tp > 1) tags.push(`TP=${m.tp}`);
+      if (m.replicas > 1) tags.push(`副本×${m.replicas}`);
+      if (m.gpus) tags.push(`GPU ${m.gpus.join(",")}`);
+      if (m.video_coexist) tags.push("可与视频并存");
+      if (m.active) tags.push("当前布局");
+      return `<label class="mm-mode ${m.id === mm.mode ? "on" : ""} ${m.runnable_via_load ? "" : "off"}">
+        <input type="radio" name="mmMode" value="${escHTML(m.id)}" ${m.id === mm.mode ? "checked" : ""} ${m.runnable_via_load ? "" : "disabled"}>
+        <span class="mm-mode-head"><b>${escHTML(m.label)}</b>
+          <span class="mm-tags">${tags.map((t) => `<span class="badge">${escHTML(t)}</span>`).join("")}</span></span>
+        <span class="mm-note dim small">${escHTML(m.note || "")}</span>
+        ${m.ctx_gain_requires_host && m.host_command ? `<span class="mm-host warn-txt small">ctx 上限需先在宿主执行：<code>${escHTML(m.host_command)}</code></span>` : ""}
+      </label>`;
+    }).join("");
+    const isRunning = !!running[mm.selected];
+    detail = `
+      <div class="mm-engine dim small">${c.engine === "vllm" ? "vLLM" : "llama.cpp"} · 权重 ${c.weights_gb ? c.weights_gb.toFixed(0) + "GB" : "未知"} · 当前 enforced ctx ${(c.enforced_max_len || 0).toLocaleString()}</div>
+      <div class="mm-modes">${items}</div>
+      <div class="mm-actions">
+        <button id="mmLoadBtn" class="primary" ${mm.mode ? "" : "disabled"}>按选中布局加载</button>
+        <button id="mmUnloadBtn" class="danger" ${isRunning ? "" : "disabled"}>卸载该模型</button>
+      </div>
+      <div class="dim small">加载为异步操作，进度见下方状态条；切换布局会先卸旧后端。持久化（写 models.json）请用宿主 start.sh，此处只改当次运行。</div>`;
+  }
+  body.innerHTML = `<div class="mm-wrap"><div class="mm-models">${rows}</div><div class="mm-detail">${detail}</div></div>`;
+
+  body.querySelectorAll(".mm-model").forEach((b) => (b.onclick = () => {
+    mm.selected = b.dataset.model; mm.mode = null; mmRender();
+  }));
+  body.querySelectorAll("input[name=mmMode]").forEach((r) => (r.onchange = () => {
+    mm.mode = r.value; mmRender();
+  }));
+  const loadBtn = $id("mmLoadBtn"), unloadBtn = $id("mmUnloadBtn");
+  if (loadBtn) loadBtn.onclick = mmLoad;
+  if (unloadBtn) unloadBtn.onclick = () => mmUnload(mm.selected);
+}
+
+async function mmPollOp(requestId) {
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 2000));
+    let op;
+    try { op = await gwApi("ops/" + requestId); }
+    catch (e) { mmSetOp(`⚠ 操作状态查询失败：${escHTML(e.message)}`, "warn"); break; }
+    const o = op.op || op;
+    mmSetOp(`<span class="spin" data-spin="braille">⠋</span> [${escHTML(o.kind || "")}] ${escHTML(o.model || "")} · ${escHTML(o.stage || o.status)} — ${escHTML(o.detail || "")}`,
+      o.status === "failed" ? "crit" : "");
+    if (o.status === "success" || o.status === "failed") {
+      mmSetOp(`${o.status === "success" ? "✓" : "✗"} [${escHTML(o.kind || "")}] ${escHTML(o.model || "")} — ${escHTML(o.detail || o.error || o.status)}`,
+        o.status === "success" ? "ok" : "crit");
+      break;
+    }
+  }
+  mmSetBusy(false);
+  mmRefresh();
+}
+
+async function mmLoad() {
+  if (!mm.selected || mm.busy) return;
+  const payload = { model: mm.selected, wait: false };
+  if (mm.mode && mm.mode !== "auto") payload.mode = mm.mode;
+  mmSetBusy(true);
+  mmSetOp(`提交加载 ${escHTML(mm.selected)}（${escHTML(mm.mode || "auto")}）…`);
+  try {
+    const r = await gwApi("load", payload);
+    const rid = r.request_id || r.op?.request_id;
+    if (rid) { mmPollOp(rid); return; }
+    mmSetOp("✓ " + escHTML(r.detail || "已就绪"), "ok");
+  } catch (e) {
+    mmSetOp(`✗ 加载失败：${escHTML(e.message)}`, "crit");
+  }
+  mmSetBusy(false);
+  mmRefresh();
+}
+
+async function mmUnload(name) {
+  if (!name || mm.busy) return;
+  mmSetBusy(true);
+  mmSetOp(`卸载 ${escHTML(name)}…`);
+  try {
+    const r = await gwApi("unload", { model: name });
+    const o = r.op || r;
+    mmSetOp(`✓ ${escHTML(o.detail || r.detail || name + " 已卸载")}`, "ok");
+  } catch (e) {
+    mmSetOp(`✗ 卸载失败：${escHTML(e.message)}`, "crit");
+  }
+  mmSetBusy(false);
+  mmRefresh();
+}
+
+async function mmUnloadAll() {
+  if (mm.busy) return;
+  if (!confirm("卸载全部空闲模型？（正忙/加载中的会跳过；网关常驻，下一请求仍会按需自动加载）")) return;
+  mmSetBusy(true);
+  mmSetOp("全部卸载中…");
+  try {
+    const r = await gwApi("unload_all", {});
+    const un = (r.unloaded || []).join(", ") || "无";
+    const busy = (r.busy || []).map((b) => b.model).join(", ");
+    mmSetOp(`✓ 已卸载：${escHTML(un)}${busy ? ` · <span class="warn-txt">正忙跳过：${escHTML(busy)}</span>` : ""}`, "ok");
+  } catch (e) {
+    mmSetOp(`✗ 全部卸载失败：${escHTML(e.message)}`, "crit");
+  }
+  mmSetBusy(false);
+  mmRefresh();
+}
+
+function mmUpdateRuntime(snap) {
+  // 每秒快照只刷新左侧运行状态，不重渲染面板（避免打断用户选择布局）
+  if (!mm.catalog) return;
+  const running = {};
+  for (const m of snap.models || []) running[m.name] = m;
+  document.querySelectorAll(".mm-model").forEach((b) => {
+    const n = b.dataset.model, rt = running[n];
+    const st = $(".mm-mstat", b), lay = $(".mm-mlayout", b);
+    if (!st) return;
+    st.textContent = rt ? rt.status : "未加载";
+    st.className = "mm-mstat " + (rt ? (rt.status === "loading" ? "warn-txt" : "ok-txt") : "dim");
+    const act = mm.catalog[n]?.active || {};
+    lay.textContent = rt
+      ? `GPU ${rt.gpus}${(act.replicas || 1) > 1 ? ` · 副本×${act.replicas}` : (act.tp || 1) > 1 ? ` · TP=${act.tp}` : ""}`
+      : "";
+  });
+  const unloadBtn = $id("mmUnloadBtn");
+  if (unloadBtn && !mm.busy) unloadBtn.disabled = !running[mm.selected];
+}
+
 /* ── 主循环 ── */
 let paused = false, timer = null, intervalMs = 1000;
 async function tick() {
@@ -493,6 +695,7 @@ let lastSnap = null;
 function paint(snap) {
   renderTop(snap); renderAlerts(snap); renderGpus(snap); renderLlm(snap);
   renderCpu(snap); renderSys(snap); renderNet(snap); renderDio(snap); renderProcs(snap);
+  mmUpdateRuntime(snap);
 }
 function setPaused(v) {
   paused = v;
@@ -574,6 +777,9 @@ setInterval(() => {
   } catch (e) { /* 主题列表失败不阻塞数据 */ }
 
   $id("pauseBtn").onclick = () => setPaused(!paused);
+  $id("mmRefreshBtn").onclick = () => mmRefresh();
+  $id("mmUnloadAllBtn").onclick = mmUnloadAll;
+  mmRefresh();
   document.querySelectorAll(".sortbtns button").forEach((b) =>
     (b.onclick = () => { procSort = b.dataset.sort; if (lastSnap) renderProcs(lastSnap); }));
   $id("intSel").onchange = (e) => { intervalMs = +e.target.value; restartTimer(); };
