@@ -20,6 +20,9 @@ index 0000000..13f40de
 +
 +COPY vllm_looped_qwen38 /opt/vllm_looped_qwen38
 +RUN python3 -m pip install --no-cache-dir --no-deps /opt/vllm_looped_qwen38
++
++# QSA NVFP4 KV 的架构白名单放行 Looped 变体（与原版共用同一 QSA 实现）
++RUN python3 -c "import pathlib, vllm; p = pathlib.Path(vllm.__file__).parent / 'models/qwen4_exp/nvidia/qsa.py'; s = p.read_text(); old = 'if architecture != \"Qwen4MoeForConditionalGeneration\":'; new = 'if architecture not in (\"Qwen4MoeForConditionalGeneration\", \"LoopedQwen4MoeForConditionalGeneration\"):'; assert old in s, 'qsa.py 白名单未找到'; p.write_text(s.replace(old, new))"
 diff --git a/tests/test_qwen4_35b_loop.py b/tests/test_qwen4_35b_loop.py
 index d1acf0a..5e934ca 100644
 --- a/tests/test_qwen4_35b_loop.py

@@ -122,7 +122,7 @@ Qwen4 原生支持 1M，其余下列 Qwen3 模型原生多为 256K；`models.jso
 | 模型 | 实际上限 | 说明 |
 |---|---|---|
 | qwen4-35b-a3b | 1M（原生） | BF16 单卡，原生 NVFP4 KV + FP8 indexer 缓存；KV 池实测 2,367,882 tokens，n-gram 表 offload 到主内存 |
-| Qwen4-Mix | 1M（原生，单路） | BF16 + Looped T=3，FP8 KV；KV 池实测 1,117,506 tokens；1,048,515-token 总上下文请求已通过，无 OOM |
+| Cinlyn3.1 | 1M（原生，单路） | BF16 + Looped T=3，FP8 KV；KV 池实测 1,117,506 tokens；1,048,515-token 总上下文请求已通过，无 OOM |
 | glm5.3-flash | 96K（98,304 tokens） | 320B-A18B NVFP4 双卡独占，`util=0.989`，权重全部驻留 GPU；KV 池实测 108,386 tokens |
 | qwen3.8-flash-next | 1M | 官方 YaRN factor 4.0（混合注意力，KV 开销小） |
 | qwen3.8-flash-next-iq3s | 1M | llama.cpp 引擎 + YaRN factor 4.0（`--rope-scaling yarn`），与 vLLM 旗舰同语义；实测单卡 96GB 显存 85GB 可跑，2×48GB 机自动跨卡分层（`--split-mode layer`）摊分 |
@@ -156,7 +156,7 @@ YaRN 通过 `gw.extra_args`（`--hf-overrides`）+ `gw.env`（`VLLM_ALLOW_LONG_M
 | 模型 | 精度 | 大小 | 卡数 | 默认推荐 |
 |---|---|---|---|---|
 | qwen4-35b-a3b | BF16 | 106G（GPU 权重 72.7G） | 1 卡（GPU1） | ✅ 原生 1M，另需约 41GB 主内存 |
-| Qwen4-Mix | BF16 + Looped | 复用上述基座 + 104.6MB 适配器 | 1 卡（GPU0） | T=3，单路 1M 上下文，工程推理与工具调用 |
+| Cinlyn3.1 | BF16 + Looped | 复用上述基座 + 104.6MB 适配器 | 1 卡（GPU0） | T=3，单路 1M 上下文，工程推理与工具调用 |
 | qwen3.8-27b | FP8 | 29G | 1 卡（GPU1） | ✅ 默认在线 |
 | qwen3.8-27b | BF16 | 54G | 1 卡 | 备用 |
 | qwen3.6-35b-a3b | FP8 | 35G | 1 卡 | ✅ |

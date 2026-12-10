@@ -9,7 +9,7 @@
     "gpu_count": 2
   },
   "llm": {
-    "Qwen4-Mix": {
+    "Cinlyn3.1": {
       "repo": "Qwen/Qwen4-35B-A3B",
       "engine": "vllm",
       "min_gpus": 1,
@@ -51,6 +51,290 @@
           "vllm_looped_qwen38.worker_ext.LoopedWorkerExtension",
           "--kv-cache-dtype",
           "fp8",
+          "--attention-config",
+          "{\"indexer_kv_dtype\":\"fp8\"}",
+          "--engram-config",
+          "{\"cpu_offload\":true}",
+          "--additional-config",
+          "{\"gdn_prefill_backend\":\"triton\"}",
+          "--compilation-config",
+          "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}",
+          "--no-enable-prefix-caching"
+        ]
+      },
+      "capabilities": {
+        "input_modalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "streaming": true,
+        "tool_calls": true,
+        "structured_outputs": true,
+        "reasoning": true,
+        "vision": true,
+        "video_input": true
+      }
+    },
+    "Cinlyn3.1-highspeed": {
+      "repo": "Qwen/Qwen4-35B-A3B",
+      "repo_fp8": "Qwen/Qwen4-35B-A3B-FP8",
+      "engine": "vllm",
+      "min_gpus": 1,
+      "variants": {
+        "fp8": 40
+      },
+      "ctx_default": 1048576,
+      "max_ctx": 1048576,
+      "think": true,
+      "desc": "Looped-Qwen4-35B-A3B 官方FP8基座 + 同一独立Looped适配器，双卡每卡一副本（replicas=2）负载均衡，聚合吞吐≈×2，每副本2路1M上下文",
+      "menu_brief": "[视觉·图+视频] 【高速双副本】Looped Qwen4 FP8，L12-L27循环T=3，双卡replicas=2，每路1M上下文",
+      "gw": {
+        "gpus": "0,1",
+        "variant": "fp8",
+        "util": 0.92,
+        "max_len": 1048576,
+        "max_num_seqs": 4,
+        "replicas": 2,
+        "image": "looped-qwen4-vllm:local",
+        "tool_call_parser": "qwen4",
+        "reasoning_parser": "qwen4",
+        "env": {
+          "VLLM_LOOPED_CKPT": "/models/looped-qwen4-adapter/ckpt_best_alesha_v3.safetensors",
+          "VLLM_LOOPED_NUM_PASSES": "3",
+          "VLLM_LOOPED_CD_OMEGA": "0.0",
+          "VLLM_LOOPED_CD_REF": "first",
+          "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
+          "VLLM_CACHE_ROOT": "/root/.cache/looped-qwen4"
+        },
+        "extra_args": [
+          "--tokenizer-mode",
+          "qwen4",
+          "--dtype",
+          "bfloat16",
+          "--trust-remote-code",
+          "--hf-overrides",
+          "{\"architectures\":[\"LoopedQwen4MoeForConditionalGeneration\"]}",
+          "--worker-extension-cls",
+          "vllm_looped_qwen38.worker_ext.LoopedWorkerExtension",
+          "--kv-cache-dtype",
+          "nvfp4",
+          "--attention-config",
+          "{\"indexer_kv_dtype\":\"fp8\"}",
+          "--engram-config",
+          "{\"cpu_offload\":true}",
+          "--additional-config",
+          "{\"gdn_prefill_backend\":\"triton\"}",
+          "--compilation-config",
+          "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}",
+          "--no-enable-prefix-caching"
+        ]
+      },
+      "capabilities": {
+        "input_modalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "streaming": true,
+        "tool_calls": true,
+        "structured_outputs": true,
+        "reasoning": true,
+        "vision": true,
+        "video_input": true
+      }
+    },
+    "Cinlyn3.1-highspeed-short": {
+      "repo": "Qwen/Qwen4-35B-A3B",
+      "repo_fp8": "Qwen/Qwen4-35B-A3B-FP8",
+      "engine": "vllm",
+      "min_gpus": 1,
+      "variants": {
+        "fp8": 40
+      },
+      "ctx_default": 524288,
+      "max_ctx": 1048576,
+      "think": true,
+      "desc": "Looped-Qwen4-35B-A3B FP8 + NVFP4 KV，512K 长上下文版：双卡replicas=2，每副本max_num_seqs=4、单路上限512K，整机8路并发；每副本KV 4.35M tokens（512K下余量2×）",
+      "menu_brief": "[视觉·图+视频] 【512K八路】Looped Qwen4 FP8+NVFP4 KV，双副本×4路，单路512K",
+      "gw": {
+        "gpus": "0,1",
+        "variant": "fp8",
+        "util": 0.92,
+        "max_len": 524288,
+        "max_num_seqs": 4,
+        "replicas": 2,
+        "image": "looped-qwen4-vllm:local",
+        "tool_call_parser": "qwen4",
+        "reasoning_parser": "qwen4",
+        "env": {
+          "VLLM_LOOPED_CKPT": "/models/looped-qwen4-adapter/ckpt_best_alesha_v3.safetensors",
+          "VLLM_LOOPED_NUM_PASSES": "3",
+          "VLLM_LOOPED_CD_OMEGA": "0.0",
+          "VLLM_LOOPED_CD_REF": "first",
+          "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
+          "VLLM_CACHE_ROOT": "/root/.cache/looped-qwen4"
+        },
+        "extra_args": [
+          "--tokenizer-mode",
+          "qwen4",
+          "--dtype",
+          "bfloat16",
+          "--trust-remote-code",
+          "--hf-overrides",
+          "{\"architectures\":[\"LoopedQwen4MoeForConditionalGeneration\"]}",
+          "--worker-extension-cls",
+          "vllm_looped_qwen38.worker_ext.LoopedWorkerExtension",
+          "--kv-cache-dtype",
+          "nvfp4",
+          "--attention-config",
+          "{\"indexer_kv_dtype\":\"fp8\"}",
+          "--engram-config",
+          "{\"cpu_offload\":true}",
+          "--additional-config",
+          "{\"gdn_prefill_backend\":\"triton\"}",
+          "--compilation-config",
+          "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}",
+          "--no-enable-prefix-caching"
+        ]
+      },
+      "capabilities": {
+        "input_modalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "streaming": true,
+        "tool_calls": true,
+        "structured_outputs": true,
+        "reasoning": true,
+        "vision": true,
+        "video_input": true
+      }
+    },
+    "Cinlyn3.1-replicas2": {
+      "repo": "Qwen/Qwen4-35B-A3B",
+      "engine": "vllm",
+      "min_gpus": 1,
+      "variants": {
+        "bf16": 73
+      },
+      "ctx_default": 1048576,
+      "max_ctx": 1048576,
+      "think": true,
+      "desc": "Looped-Qwen4-35B-A3B BF16，双卡每卡一副本（replicas=2）负载均衡，FP8 KV；每副本 KV 约1.12M tokens：1路1M长上下文或2路短上下文并发",
+      "menu_brief": "[视觉·图+视频] 【BF16双副本】Looped Qwen4 BF16，双卡replicas=2，每副本1路1M或2路短上下文",
+      "gw": {
+        "gpus": "0,1",
+        "variant": "bf16",
+        "util": 0.99,
+        "preflight_margin_mb": 0,
+        "max_len": 1048576,
+        "max_num_seqs": 2,
+        "image": "looped-qwen4-vllm:local",
+        "tool_call_parser": "qwen4",
+        "reasoning_parser": "qwen4",
+        "env": {
+          "VLLM_LOOPED_CKPT": "/models/looped-qwen4-adapter/ckpt_best_alesha_v3.safetensors",
+          "VLLM_LOOPED_NUM_PASSES": "3",
+          "VLLM_LOOPED_CD_OMEGA": "0.0",
+          "VLLM_LOOPED_CD_REF": "first",
+          "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
+          "VLLM_CACHE_ROOT": "/root/.cache/looped-qwen4"
+        },
+        "extra_args": [
+          "--tokenizer-mode",
+          "qwen4",
+          "--dtype",
+          "bfloat16",
+          "--trust-remote-code",
+          "--hf-overrides",
+          "{\"architectures\":[\"LoopedQwen4MoeForConditionalGeneration\"]}",
+          "--worker-extension-cls",
+          "vllm_looped_qwen38.worker_ext.LoopedWorkerExtension",
+          "--kv-cache-dtype",
+          "fp8",
+          "--attention-config",
+          "{\"indexer_kv_dtype\":\"fp8\"}",
+          "--engram-config",
+          "{\"cpu_offload\":true}",
+          "--additional-config",
+          "{\"gdn_prefill_backend\":\"triton\"}",
+          "--compilation-config",
+          "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}",
+          "--no-enable-prefix-caching"
+        ],
+        "replicas": 2
+      },
+      "capabilities": {
+        "input_modalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "streaming": true,
+        "tool_calls": true,
+        "structured_outputs": true,
+        "reasoning": true,
+        "vision": true,
+        "video_input": true
+      }
+    },
+    "Cinlyn3.1-highspeed-short-ultra": {
+      "repo": "Qwen/Qwen4-35B-A3B",
+      "repo_fp8": "Qwen/Qwen4-35B-A3B-FP8",
+      "engine": "vllm",
+      "min_gpus": 1,
+      "variants": {
+        "fp8": 40
+      },
+      "ctx_default": 262144,
+      "max_ctx": 1048576,
+      "think": true,
+      "desc": "Looped-Qwen4-35B-A3B FP8 + NVFP4 KV，短上下文超高并发版：双卡replicas=2，每副本max_num_seqs=8、单路上限256K，整机16路并发；每副本KV 4.35M tokens（256K下余量2×）",
+      "menu_brief": "[视觉·图+视频] 【短上下文16路】Looped Qwen4 FP8+NVFP4 KV，双副本×8路，单路256K",
+      "gw": {
+        "gpus": "0,1",
+        "variant": "fp8",
+        "util": 0.92,
+        "max_len": 262144,
+        "max_num_seqs": 8,
+        "replicas": 2,
+        "image": "looped-qwen4-vllm:local",
+        "tool_call_parser": "qwen4",
+        "reasoning_parser": "qwen4",
+        "env": {
+          "VLLM_LOOPED_CKPT": "/models/looped-qwen4-adapter/ckpt_best_alesha_v3.safetensors",
+          "VLLM_LOOPED_NUM_PASSES": "3",
+          "VLLM_LOOPED_CD_OMEGA": "0.0",
+          "VLLM_LOOPED_CD_REF": "first",
+          "VLLM_ENGINE_READY_TIMEOUT_S": "1800",
+          "VLLM_CACHE_ROOT": "/root/.cache/looped-qwen4"
+        },
+        "extra_args": [
+          "--tokenizer-mode",
+          "qwen4",
+          "--dtype",
+          "bfloat16",
+          "--trust-remote-code",
+          "--hf-overrides",
+          "{\"architectures\":[\"LoopedQwen4MoeForConditionalGeneration\"]}",
+          "--worker-extension-cls",
+          "vllm_looped_qwen38.worker_ext.LoopedWorkerExtension",
+          "--kv-cache-dtype",
+          "nvfp4",
           "--attention-config",
           "{\"indexer_kv_dtype\":\"fp8\"}",
           "--engram-config",
