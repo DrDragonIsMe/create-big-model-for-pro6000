@@ -5,11 +5,17 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;
 
 const DEFAULT_NODES = [
   {id:"home-pro6000-dual", label:"家庭双 Pro6000", kind:"stack", url:"http://100.95.107.118:9001"},
+  {id:"home-pro6000-dual-b", label:"家庭双 Pro6000 ②", kind:"stack", url:"http://100.66.5.30:9001"},
   {id:"workstation-4090-dual", label:"4090 工作站", kind:"stack", url:"http://100.78.215.20:9001"},
   {id:"tju-pro6000-single", label:"天大 Pro6000", kind:"stack", url:"http://100.119.153.75:9001"},
   {id:"dgx-spark-pair", label:"DGX Spark 双机", kind:"spark", relay:"dgx-spark-pair"},
 ];
-let nodes = JSON.parse(localStorage.getItem("ai-nodes") || "null") || DEFAULT_NODES;
+let storedNodes = null;
+try { storedNodes = JSON.parse(localStorage.getItem("ai-nodes") || "null"); } catch (e) { storedNodes = null; }
+// 存过自定义列表的浏览器也要能看到后来新增的默认节点：按 id 补缺，用户顺序不变
+let nodes = Array.isArray(storedNodes)
+  ? storedNodes.concat(DEFAULT_NODES.filter(d => !storedNodes.some(s => s.id === d.id)))
+  : DEFAULT_NODES;
 let token = localStorage.getItem("ai-token") || "";
 let cur = null;
 let tab = "ov";

@@ -21,6 +21,12 @@ NODES = {
         "fallback_url": "http://100.95.107.118:8000",
         "protocol": "gateway-negotiation-v1",
     },
+    "home-pro6000-dual-b": {
+        "aliases": ("116", "home2", "mz23"),
+        "url": "http://192.168.100.116:8000",
+        "fallback_url": "http://100.66.5.30:8000",
+        "protocol": "gateway-negotiation-v1",
+    },
     "workstation-4090-dual": {
         "aliases": ("111", "4090"),
         "url": "http://192.168.100.111:8000",

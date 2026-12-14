@@ -1,7 +1,7 @@
 # 本地 AI 服务（LLM + 视频生成 + 对口型数字人）
 
 Docker 部署，GPU 数量 1~2 张、单卡 48~96GB 自适应（摆放按本机 nvidia-smi 实算）。
-本目录是全网同构服务器的源参考蓝本（家庭 `home-pro6000-dual`）；`tju-pro6000-single`（1×96GB）与 `workstation-4090-dual`（2×48GB）跑同一套代码。
+本目录是全网同构服务器的源参考蓝本（家庭 `home-pro6000-dual`）；同规格的 `home-pro6000-dual-b`（家庭第二台，2×96GB）、`tju-pro6000-single`（1×96GB）与 `workstation-4090-dual`（2×48GB）跑同一套代码。
 
 ## 日常使用
 
@@ -35,17 +35,18 @@ curl -X POST http://<服务器IP>:8000/v1/gateway/load -H 'Content-Type: applica
 ./scripts/manage.sh verify  # 通过网关逐模型实测：正文非空 + 工具调用解析
 # GUI 管理后台（集群总览/下载/布局切换/任务/监控，等价上面这些命令的点点点）：浏览器开 http://<本机IP>:9001
 python3 scripts/gen_video.py "提示词"   # MiniMax H3 文生视频（--turbo 加速，--first/--last 首/尾帧）
+python3 scripts/gen_speech.py "过年啦！" --instruct "8岁中国男童，清亮自然的童声，活泼亲切" --out data/output/speech.wav  # VoiceDesign 童声
 python3 sysmonitor/sysmon.py            # 实时监控：GPU/CPU/网速/磁盘IO/进程/模型吞吐，全当前值仪表（q退出 Space暂停 A动画 P进程排序 T切主题）
 python3 sysmonitor/sysmon_web.py        # 实时监控 Web 版：浏览器看板 http://<本机IP>:8088（已随 compose 常驻 ai-sysmon-web；与 CLI 可同开）
 ```
 
 ### 集群统一管理 CLI
 
-`./scripts/ai` 是四节点统一的远程管理入口，直接复用各节点现有 VPN/HTTP 网关，不需要 SSH，也不会修改节点信任关系。节点可用完整 `node_id` 或别名 `home` / `111` / `tju` / `dgx`；默认节点为 `home`。
+`./scripts/ai` 是五节点统一的远程管理入口，直接复用各节点现有 VPN/HTTP 网关，不需要 SSH，也不会修改节点信任关系。节点可用完整 `node_id` 或别名 `home` / `116` / `111` / `tju` / `dgx`；默认节点为 `home`。
 
 ```bash
 ./scripts/ai nodes                         # 节点、VPN 地址与协议能力
-./scripts/ai status --all                  # 并发查询四节点；单点失败不影响其他节点
+./scripts/ai status --all                  # 并发查询五节点；单点失败不影响其他节点
 ./scripts/ai models --all                  # 全部模型与加载状态
 ./scripts/ai --node 111 gpus               # GPU 容量、占用与在途请求
 ./scripts/ai --node tju modes --model qwen3.8-27b
@@ -76,7 +77,7 @@ DGX 是独立栈，只支持 `nodes` / `status` / `models` 只读查询；`load`
 - LLM API（OpenAI 兼容）: http://localhost:8000/v1/chat/completions
 - ComfyUI 图形界面: http://localhost:8188（第二实例 8189）；显存驻留策略按本机派生（整条流水线放得下才 `--highvram`，48GB 卡跑 H3 时阶段间卸到 CPU，见 `模型切换说明.md`）
 - 监控看板（Web，常驻）: http://localhost:8088 —— sysmonitor GPU/吞吐/网速/磁盘/进程实时仪表，含温度与系统压力告警区；支持跟随系统 / 浅色 / 深色；终端版 `python3 sysmonitor/sysmon.py` 可同时开
-- **管理后台（GUI，常驻）**: http://localhost:9001 —— 集群总览、温度/负载告警、DGX head/worker 统一内存状态、模型吞吐、内存/磁盘/网络与进程详情，以及模型下载、布局切换（gateway-layout-v1 目录）和任务日志；打开任意一台即可看到四台（浏览器直连各节点 agent:9001，DGX 经 relay 只读）。控制台支持跟随系统 / 浅色 / 深色。agent 只是遥控器：下载=manage.sh、持久布局=menu.py、运行态切换=网关，写配置的仍然只有 menu.py
+- **管理后台（GUI，常驻）**: http://localhost:9001 —— 集群总览、温度/负载告警、DGX head/worker 统一内存状态、模型吞吐、内存/磁盘/网络与进程详情，以及模型下载、布局切换（gateway-layout-v1 目录）和任务日志；打开任意一台即可看到五台（浏览器直连各节点 agent:9001，DGX 经 relay 只读）。控制台支持跟随系统 / 浅色 / 深色。agent 只是遥控器：下载=manage.sh、持久布局=menu.py、运行态切换=网关，写配置的仍然只有 menu.py
 
 文本模型 ↔ 视频的切换、`--switch` 快速切换（含远程 `gateway/switch` 接口）、显存腾挪、管理接口（`status` / `unload_all` / `switch`）、以及客户端 agent 的细粒度协商接口（`capabilities` 说明接口 / `gpus` GPU 发现 / `load` 指定 GPU 加载 / `ops` 状态轮询 / `unload` 按模型卸载）见 **`模型切换说明.md`**。
 
@@ -179,6 +180,7 @@ YaRN 通过 `gw.extra_args`（`--hf-overrides`）+ `gw.env`（`VLLM_ALLOW_LONG_M
 | 对口型（S2V） | Wan2.2 S2V 14B（BF16+FP8） | ✅ |
 | 对口型（V2V） | InfiniteTalk（单人/双人唇形模型） | ✅ |
 | 文生图 | Qwen-Image 2512 FP8 | ✅ |
+| 语音合成/童声设计 | Qwen3-TTS 1.7B VoiceDesign | ✅ |
 | 数字人 | LongCat-Avatar 15B + LoRA | ✅ |
 
 ### 共享组件
@@ -190,8 +192,8 @@ YaRN 通过 `gw.extra_args`（`--hf-overrides`）+ `gw.env`（`VLLM_ALLOW_LONG_M
 ## 目录
 
 - `models.json` — 模型清单（显存/卡数/下载源），新增模型唯一入口
-- `models/llm` — 文本模型 ｜ `models/comfy` — 视频模型（ComfyUI 目录结构）
-- `scripts/` — ai（四节点统一网关管理 CLI）、init.sh（新机器一键初始化）、start.sh（启动）、manage.sh（模型）、menu.py（菜单与守卫逻辑）、comfyui_gpu1.sh（GPU1 第二 ComfyUI 实例，幂等）
+- `models/llm` — 文本模型 ｜ `models/comfy` — 视频模型（ComfyUI 目录结构）｜ `models/tts` — 语音合成模型
+- `scripts/` — ai（五节点统一网关管理 CLI）、init.sh（新机器一键初始化）、start.sh（启动）、manage.sh（模型）、menu.py（菜单与守卫逻辑）、comfyui_gpu1.sh（GPU1 第二 ComfyUI 实例，幂等）
 - `sysmonitor/` — 实时监控（curses/文本/Web看板/截图；GPU/网速/磁盘IO/进程/模型吞吐 当前值仪表；Web 支持跟随系统、浅色与 7 套暗色配色、统一健康告警，并可分节点显示 DGX Spark head/worker 的统一内存与模型驻留；详见 `sysmonitor/README.md`）
 - `console/` — GUI 管理后台 agent（9001；agent.py + web/ 静态前端 + console.json relay 白名单。读网关/sysmon、驱动 manage.sh/menu.py；bind-mount 代码，`docker compose restart console` 即生效）
 - `模型切换说明.md` — 文本/视频切换与管理接口（客户端操作依据）
