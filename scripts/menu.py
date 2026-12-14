@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """启动入口核心：检测 GPU → 选 LLM → 按余量灰化视频选项 → 生成 .env + compose.selected.yaml"""
-import argparse, fnmatch, json, os, re, shutil, subprocess, sys
+import argparse, fnmatch, json, math, os, re, shutil, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
@@ -14,6 +14,9 @@ import hwprofile  # 探测 + 派生预算：meta 里那批绝对 GB 的唯一替
 
 LAST_LLM_FILE = os.environ.get("AI_LAST_LLM_FILE", os.path.join(ROOT, "data/gateway/state.json"))
 DEFAULT_LLM = "qwen3.8-flash-next"
+# vLLM 在权重之外必留的运行显存（峰值激活 + CUDA-graph）。反算上下文用 vllm_ctx 里的这一份，
+# 摆放用 run_reserve()（安全垫低于它时按它兜底）——两边不同源的话，max_len 会超出引擎给的 KV 池。
+RUNTIME_RESERVE_GB = 4
 
 def load_manifest():
     with open("models.json", encoding="utf-8") as f:
@@ -101,21 +104,46 @@ def pool_cap(gpu_count, gmem, llm=None):
     与 compute 里 flagship 分支的硬校验同口径——准入和使用必须是同一个数。"""
     return int(gmem * gpu_count * (llm or {}).get("pool_util", 0.92))
 
-def vllm_ctx(d, vram_eff, gmem, mem_util, tp):
-    """vLLM 单请求上下文：(每卡预算×卡数 − 权重 − 4GB 运行预留) × 实测 KV 密度，
-    封顶 max(原生上限, YaRN 扩展上限)。真实摆放（compute）与互推面板（suggest_modes）
-    共用这一份——建议数和摆放数不同源的话，迟早会漂成两套。
-
-    密度两个来源：kv_tokens_per_gb 是 calib_vram.py text 从 vLLM 自己日志里量的
-    （qwen3.8-27b@48GB：KV 11.99GiB / 190,622 tokens = 15898 tokens/GB）；
+def kv_density(d):
+    """KV 密度（tokens/GB）两个来源：kv_tokens_per_gb 是 calib_vram.py text 从 vLLM
+    自己日志里量的（qwen3.8-27b@48GB：KV 11.99GiB / 190,622 tokens = 15898 tokens/GB）；
     15300 是更早那台 96GB 机器上估出来的旧值，留着当"没量过"的兜底。
     这数是 per-model 的属性、不是机器的：27B 是 Qwen3_5ForConditionalGeneration
     混合 Mamba cache，KV 才这么密；换成纯 attention 模型会低一个量级。"""
-    ctx_cap = max(int(d.get("max_ctx") or d["ctx_default"]), yarn_override_limit(d))
-    ctx_cap = min(ctx_cap, int(d.get("served_max_ctx") or ctx_cap))
+    return int(d.get("kv_tokens_per_gb") or 15300)
+
+def ctx_ceiling(d):
+    """对外服务的最长上下文天花板：max(原生上限, YaRN 扩展上限)，再被 served_max_ctx 收口。"""
+    cap = max(int(d.get("max_ctx") or d["ctx_default"]), yarn_override_limit(d))
+    return min(cap, int(d.get("served_max_ctx") or cap))
+
+def llm_util(vram_eff, kv_gb, gmem, gap, cap=0.92):
+    """权重 + 运行预留 + KV 池 → gpu_memory_utilization：向上取整到 0.01（宁可多留 0.01，
+    也别让四舍五入把 KV 池算少），封顶 cap（模型自己的 pool_util，默认 0.92），
+    与 pool_cap / flagship 分支同一个池上限。"""
+    return min(cap, math.ceil((vram_eff + gap + kv_gb) / gmem * 100) / 100)
+
+def run_reserve(meta):
+    """vLLM 在权重之外必留的显存：安全垫不足引擎口径时按 RUNTIME_RESERVE_GB 算，
+    摆放（llm_util / free_video）与反算上下文（vllm_ctx）必须吃同一个数。"""
+    return max(int(meta["safety_gap_gb"]), RUNTIME_RESERVE_GB)
+
+def kv_gb_for(d, tokens):
+    """承载 tokens 长的上下文需要多少 GB KV 池——vllm_ctx 的反函数，共用同一份密度来源，
+    否则"预留多少 KV"和"KV 能换多长上下文"会漂成两套数。"""
+    need = tokens / kv_density(d)
+    if d.get("kv_tokens_per_gb"):
+        need /= 0.98  # 实测密度不含 CUDA-graph 预留，反推时把这 2% 加回去（见 vllm_ctx）
+    return need
+
+def vllm_ctx(d, vram_eff, gmem, mem_util, tp):
+    """vLLM 单请求上下文：(每卡预算×卡数 − 权重 − 4GB 运行预留) × KV 密度，
+    封顶 ctx_ceiling()。真实摆放（compute）与互推面板（suggest_modes）共用这一份，
+    反推 KV 预留用 kv_gb_for()——两个方向必须同源，否则摆出来的 util 撑不起算出来的 max_len。"""
+    ctx_cap = ctx_ceiling(d)
     total = gmem * mem_util * (tp if tp > 1 else 1)
-    kv_gb = max(0.0, total - vram_eff - 4)  # 权重之外可用于 KV 的显存
-    density = int(d.get("kv_tokens_per_gb") or 15300)
+    kv_gb = max(0.0, total - vram_eff - RUNTIME_RESERVE_GB)  # 权重之外可用于 KV 的显存
+    density = kv_density(d)
     est = int(kv_gb * density)
     if d.get("kv_tokens_per_gb"):
         # 实测密度采自 vLLM 启动日志，不含 ≥0.21 默认开启的 CUDA-graph 显存预留
@@ -389,6 +417,17 @@ def compute(args, man, gpu_count, gpu_mem, ram_gb=0):
             sys.exit(f"错误：{llm_name}:{variant}（{vram}GB）超过 {args.tp} 卡可用 "
                      f"{int(gmem * args.tp * d.get('pool_util', 0.92))}GB，TP 放不下")
 
+    # KV 预算要按"网关实际加载的那份权重"算，而摆放就得用同一个数：model_dir 在没有
+    # 显式指定精度时优先用 <name>-fp8 目录，而 variants 里的 vram 是 menu 选中的变体——
+    # 两者不一致时（如 96GB 机上 menu 自动选 bf16:54GB、网关却加载 fp8:28GB）会低估可用 KV，
+    # 把人家调好的长上下文当成"装不下"给砍掉。
+    vram_eff = vram
+    if engine == "vllm" and not args.variant and d.get("repo_fp8") \
+       and _nonempty_dir(f"models/llm/{llm_name}-fp8") and "fp8" in d["variants"]:
+        vram_eff = d["variants"]["fp8"]
+    # vLLM 最低得撑住一条 32768 tokens 的请求（vllm_ctx 的自检下限），摆放时就先把这份算出来
+    kv_floor = kv_gb_for(d, 32768) if engine == "vllm" else 0.0
+
     # ---------- 摆放 ----------
     comfy_enabled = 1
     comfy_devices, llm_devices, tp = "0", "0", 1
@@ -397,13 +436,23 @@ def compute(args, man, gpu_count, gpu_mem, ram_gb=0):
         if vram <= bud["single_llm"]:
             mode = "single"
             llm_devices = "0"
-            mem_util = round((vram + meta["safety_gap_gb"]) / gmem, 2)
-            free_video = gmem - vram - meta["safety_gap_gb"] - 2
+            # 共存模式的 KV 只能从"留给视频的那份"里切：目标取清单声明的 ctx_default
+            # （日常默认上下文），不足下限就按下限。摆放先扣 KV，free_video 才是真剩的。
+            gap = run_reserve(meta)
+            kv_plan = kv_floor
+            if engine == "vllm":
+                target = min(int(d.get("ctx_default") or 32768), ctx_ceiling(d))
+                kv_plan = max(kv_floor, kv_gb_for(d, target))
+            mem_util = llm_util(vram_eff, kv_plan, gmem, gap, d.get("pool_util", 0.92))
+            free_video = max(0.0, gmem - vram_eff - gap - kv_plan - 2)
         elif vram <= gmem - meta["safety_gap_gb"] - 2:
             # 单卡独占旗舰：模型吃满整卡，视频不可共存（与双卡旗舰同语义）
             mode = "flagship"
             llm_devices = "0"
-            mem_util = round((vram + meta["safety_gap_gb"]) / gmem, 2)
+            # 整卡都是模型的：vLLM 直接给到池上限，余下全算 KV（与双卡旗舰/显式 TP 同一个数）。
+            # llamacpp 没有 util 概念，沿用"权重+安全垫"的旧口径。
+            mem_util = (d.get("pool_util", 0.92) if engine == "vllm"
+                        else round((vram + meta["safety_gap_gb"]) / gmem, 2))
             comfy_enabled = 0
             free_video = 0
         else:
@@ -478,17 +527,18 @@ def compute(args, man, gpu_count, gpu_mem, ram_gb=0):
             free_video = 0
 
     # ---------- 上下文长度：按显卡剩余显存尽量开大 ----------
-    # 天花板（原生 vs YaRN）与 KV 估算规则收在 vllm_ctx()，互推面板用同一个函数。
-    # KV 预算要按"网关实际加载的那份权重"算。model_dir 在没有显式指定精度时优先用
-    # <name>-fp8 目录，而 variants 里的 vram 是 menu 选中的变体——两者不一致时
-    # （如 96GB 机上 menu 自动选 bf16:54GB、网关却加载 fp8:28GB）会低估可用 KV，
-    # 把人家调好的长上下文当成"装不下"给砍掉。
-    vram_eff = vram
-    if engine == "vllm" and not args.variant and d.get("repo_fp8") \
-       and _nonempty_dir(f"models/llm/{llm_name}-fp8") and "fp8" in d["variants"]:
-        vram_eff = d["variants"]["fp8"]
+    # 天花板（原生 vs YaRN）与 KV 估算规则收在 vllm_ctx()，互推面板用同一个函数；
+    # 权重口径 vram_eff 与 KV 下限 kv_floor 已在摆放前算好，两边共用。
     if engine == "vllm":
         max_len, kv_gb, density = vllm_ctx(d, vram_eff, gmem, mem_util, tp)
+        if kv_gb < kv_floor:
+            # 摆放给不出最低上下文的 KV。与其落一份引擎起不来的配置、让人去翻 vLLM 的
+            # ValueError（tju 114 当时就是这样：util 0.33 / KV 0.05GiB / max_len 32768），
+            # 不如在这里说清缺多少、能怎么办。
+            sys.exit(f"错误：{llm_name}:{variant}（权重 {vram_eff}GB）在 {tp}×{gmem}GB、"
+                     f"util={mem_util} 下只剩 {kv_gb:.1f}GB 给 KV，撑不住最低上下文 "
+                     f"32768 tokens（需 {kv_floor:.1f}GB）：换更小的量化版、多给一张卡，"
+                     f"或别和 ComfyUI 挤同一张卡")
         if d.get("kv_tokens_per_gb"):
             # 有实测值就再拿它反查一遍并发度：max_len 超过 kv_gb×密度就意味着一个完整请求
             # 都装不满（并发 <1.0），vLLM 起来也只是摆设。防的是陈旧实测值——
