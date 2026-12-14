@@ -209,10 +209,12 @@ def print_status(node, data):
             f"{backend.get('engine', '?'):<9} GPU={backend.get('gpus', [])} "
             f"in_flight={backend.get('in_flight', 0)}{suffix}"
         )
-    for gpu, info in sorted(data.get("gpu_free", {}).items()):
+    for gpu, info in sorted((data.get("gpu_free") or {}).items()):
         free = info.get("free", 0) / 1024
         total = info.get("total", 0) / 1024
         print(f"  GPU {gpu}: {free:.1f}/{total:.1f} GiB 空闲")
+    if data.get("gpu_error"):
+        print(f"  限制：GPU 空闲量取不到（{data['gpu_error']}）")
     if data.get("comfy_gpus"):
         print(f"  ComfyUI GPU：{data['comfy_gpus']}")
 

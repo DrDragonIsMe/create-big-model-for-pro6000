@@ -1737,9 +1737,17 @@ async def status(request: Request):
     if model:
         # 单模型过滤：客户端轮询某个模型是否加载完成（status ready / unloaded）
         out_backends = {model: out_backends[model]} if model in out_backends else {}
+    try:
+        free_map = await asyncio.to_thread(gpu_free)
+        gpu_err = None
+    except Exception as e:
+        # 容器运行一段时间后 nvidia-smi/NVML 可能失效（cgroup 设备权限被回收，
+        # 报 "Failed to initialize NVML"）；监控轮询不该因此整体 500
+        free_map, gpu_err = None, str(e)
     return {"backends": out_backends,
-            "gpu_free": await asyncio.to_thread(gpu_free),
-            "gpu_count": len(await asyncio.to_thread(gpu_free)),
+            "gpu_free": free_map,
+            "gpu_error": gpu_err,
+            "gpu_count": len(free_map) if free_map else 0,
             "comfy_gpus": sorted(await asyncio.to_thread(comfy_gpus))}
 
 
