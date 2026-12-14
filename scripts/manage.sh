@@ -6,6 +6,7 @@
 #   ./manage.sh download qwen3.8-27b fp8    下载官方 FP8 变体到 <名称>-fp8（网关优先使用）
 #   ./manage.sh download wan2.2-s2v         下载视频模型（自动附带 common 组件）
 #   ./manage.sh download qwen-image         下载生图模型（image 段，按 dest 文件表逐个归位）
+#   ./manage.sh download qwen3-tts-voice-design  下载语音设计模型到 models/tts
 #   ./manage.sh download common             只下载共享组件
 #   ./manage.sh add                         交互式新增模型到 models.json
 #   ./manage.sh check [--fix]               按已下载模型文件校准 models.json（think/上下文/工具格式）
@@ -45,6 +46,9 @@ for n, d in man.get("image", {}).items():
     dest = d.get("dest", {})
     ok = bool(dest) and all(os.path.isfile(f"models/comfy/{dd}/{ff}") for dd, ff in dest.items())
     print(f"  {'★' if ok else ' '} {n:<24} ~{d.get('size_gb','?')}GB  {d.get('desc', n)}  → {d.get('cli', '')}")
+print("== 语音合成 ==")
+for n, d in man.get("tts", {}).items():
+    print(f"  {'★' if has(f'models/tts/{n}') else ' '} {n:<24} ~{d.get('size_gb','?')}GB  {d.get('desc', n)}  → {d.get('cli', '')}")
 print("== 共享组件 ==")
 for n, d in man["common"].items():
     print(f"  {'★' if has('models/comfy/' + d['dest']) else ' '} {n:<24} -> comfy/{d['dest']}")
@@ -82,6 +86,10 @@ elif name in man["video"]:
     for cn, cd in man["common"].items():
         if not chas(cd):
             tasks.append({"mode": "comfy", "name": f"common/{cn}", **cd})
+elif name in man.get("tts", {}):
+    d = man["tts"][name]
+    tasks.append({"mode": "tts", "name": name, "repo": d["repo"],
+                  "includes": d.get("includes")})
 elif name in man.get("image", {}):
     d = man["image"][name]
     for dest_dir, fname in d["dest"].items():

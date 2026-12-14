@@ -948,6 +948,14 @@
       "desc": "Wav2Vec2 中文音频编码器（对口型用）"
     }
   },
+  "tts": {
+    "qwen3-tts-voice-design": {
+      "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+      "size_gb": 4,
+      "desc": "Qwen3-TTS 1.7B VoiceDesign：按年龄、性别和语气设计中文童声等音色",
+      "cli": "scripts/gen_speech.py"
+    }
+  },
   "image": {
     "qwen-image": {
       "repo": "Comfy-Org/Qwen-Image_ComfyUI",

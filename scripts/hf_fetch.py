@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """在 python:3.12-slim 容器内运行。按任务清单下载模型并归置目录。
-任务 JSON: {"tasks":[{"mode":"llm|comfy","name":..., "repo":..., "fallback_repo":...,
+任务 JSON: {"tasks":[{"mode":"llm|comfy|tts","name":..., "repo":..., "fallback_repo":...,
            "includes":[...], "dest":...}]}
 挂载: -v $PWD/models:/models -v <job.json>:/job.json:ro
 环境: HF_ENDPOINT(镜像站), HF_TOKEN(可选), HF_HUB_ENABLE_HF_TRANSFER=1
@@ -71,13 +71,20 @@ def fetch_llm(t):
             log("已校正 GLM-5.3-Flash 量化 ignore 路径")
     log(f"{t['name']} -> llm/{t['name']}")
 
+def fetch_tts(t):
+    dest = os.path.join(MODELS, "tts", t["name"])
+    os.makedirs(dest, exist_ok=True)
+    snapshot(t["repo"], t.get("includes"), dest)
+    log(f"{t['name']} -> tts/{t['name']}")
+
 def main():
     job = json.load(open(sys.argv[1]))
+    fetchers = {"llm": fetch_llm, "comfy": fetch_comfy, "tts": fetch_tts}
     for t in job["tasks"]:
         for attempt in range(1, 1000):
             try:
                 log(f"开始: {t['name']}  ({t['repo']})  第{attempt}次")
-                (fetch_llm if t["mode"] == "llm" else fetch_comfy)(t)
+                fetchers[t["mode"]](t)
                 break
             except KeyboardInterrupt:
                 raise
